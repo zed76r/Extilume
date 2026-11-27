@@ -90,6 +90,7 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private var connectionRecoveryRequest: UUID?
     private var connectionRecoveryConfirmation: ExternalConnectionRecoveryConfirmation?
     private var controllerGeneration = UUID()
+    private var automationQuitScheduled = false
     private var terminationPending = false
     private var quitAfterRecovery = false
 
@@ -278,7 +279,7 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private var modeSelector: (any DisplayModeSelecting)? { controller as? any DisplayModeSelecting }
 
     private var canSelectMode: Bool {
-        controller != nil && !recoveryInProgress && !confirmationInProgress && !terminationPending
+        controller != nil && !recoveryInProgress && !confirmationInProgress && !automationQuitScheduled && !terminationPending
             && !status.needsRecovery && status != .applying && status != .restoringAndQuitting
             && status != .manualConfigurationForQuit
     }
@@ -327,7 +328,7 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     private func render() {
-        let busy = recoveryInProgress || confirmationInProgress || terminationPending
+        let busy = recoveryInProgress || confirmationInProgress || automationQuitScheduled || terminationPending
         let needsOpenLid = !busy && status == .recoveryIncomplete && connectionRecoveryController != nil && !lidIsOpen()
         let text = needsOpenLid ? "恢复未完成，请开盖完成核验" : connectionRecoveryRequest != nil ? "正在确认连接…" : confirmationInProgress ? "正在确认排列…" : (recoveryInProgress ? "正在恢复…" : statusText)
         stateItem.title = text
@@ -655,12 +656,14 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     @objc private func quitApplication() {
-        guard status.canQuit, !recoveryInProgress, !confirmationInProgress, !terminationPending else { return }
+        guard status.canQuit, !recoveryInProgress, !confirmationInProgress,
+              !automationQuitScheduled, !terminationPending else { return }
         requestTermination()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         print("处理正常退出请求")
+        automationQuitScheduled = false
         guard !terminationPending else { return .terminateLater }
         if connectionRecoveryRequest != nil {
             cancelConnectionRecovery()
@@ -738,7 +741,11 @@ extension MenuBarApplicationDelegate {
             if connectionRecoveryController != nil {
                 return reply("human-confirmation-required")
             }
-            _ = perform(action, with: item)
+            if request.action == "quit" {
+                automationQuitScheduled = true
+            } else {
+                _ = perform(action, with: item)
+            }
             result = "accepted"
         }
         render()
@@ -757,7 +764,17 @@ extension MenuBarApplicationDelegate {
         let result = Thread.isMainThread
             ? MainActor.assumeIsolated { automationReply(request) }
             : DispatchQueue.main.sync { automationReply(request) }
-        guard let encoded = try? JSONEncoder().encode(result) else { return }
-        reply.setParam(NSAppleEventDescriptor(string: String(decoding: encoded, as: UTF8.self)), forKeyword: keyDirectObject)
+        if let encoded = try? JSONEncoder().encode(result) {
+            reply.setParam(NSAppleEventDescriptor(string: String(decoding: encoded, as: UTF8.self)), forKeyword: keyDirectObject)
+        }
+        if request.action == "quit", result.result == "accepted" {
+            // Return the Apple Event reply before AppKit enters its modal termination loop.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.automationQuitScheduled else { return }
+                self.automationQuitScheduled = false
+                self.render()
+                self.requestTermination()
+            }
+        }
     }
 }

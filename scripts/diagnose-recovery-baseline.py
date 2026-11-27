@@ -45,6 +45,8 @@ CONFIRM_DIALOG = r'''on run argv
     set secondsLeft to (item 2 of argv) as integer
     if phase is "before" then
         set messageText to "确认双屏现在均正常、可操作。确认后将请求一次睡眠。熄屏不代表已经休眠，请勿看到熄屏就立即唤醒；按本轮约定唤醒，实际休眠以时钟证据判定。"
+    else if phase is "new-layout" then
+        set messageText to "系统读回已确认约定的新布局 C 生效。请检查双屏画面和操作，保持当前排列。请选择「正常」以复核并保存；出现异常或已经救援，请选择对应按钮。"
     else
         set messageText to "请检查内外两屏实际画面及操作。正常请选择正常；黑屏或抖动请选择异常；已经采取恢复措施请选择救援。超时不会记为正常。"
     end if

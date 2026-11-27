@@ -18,13 +18,20 @@ D = G.D
 SCOPE = 'normal-recovery-single-batch-v2'
 EXIT_SCOPE = 'exit-provenance-single-batch-v1'
 UNATTENDED_EXIT_SCOPE = 'exit-machine-evidence-single-batch-v1'
+CONFIRMED_C_SLEEP_SCOPE = 'confirmed-c-sleep-single-batch-v1'
+CONFIRMED_C_EXIT_SCOPE = 'confirmed-c-direct-exit-single-batch-v1'
+CONFIRMED_C_SCOPES = (CONFIRMED_C_SLEEP_SCOPE, CONFIRMED_C_EXIT_SCOPE)
+EXIT_SCOPES = (EXIT_SCOPE, UNATTENDED_EXIT_SCOPE)
+SCOPE_ACTIONS = {SCOPE: G.ACTIONS, EXIT_SCOPE: G.EXIT_ACTIONS, UNATTENDED_EXIT_SCOPE: G.EXIT_ACTIONS,
+                 CONFIRMED_C_SLEEP_SCOPE: G.ACTIONS, CONFIRMED_C_EXIT_SCOPE: G.CONFIRMED_C_EXIT_ACTIONS}
 TOOLS = ('run-recovery-batch.py', 'recovery-batch-gate.py', 'diagnose-recovery-baseline.py',
          'calibrate-recovery-clock.py', 'verify-guard-interleavings.py', 'verify-guard-drill.py')
 DIALOG = '''on run argv
     try
-        set answer to display dialog (item 1 of argv) with title "Extilume 单轮确认" buttons {"异常", "救援", "正常"} default button 1 giving up after ((item 2 of argv) as integer)
+        set normalButton to item 3 of argv
+        set answer to display dialog (item 1 of argv) with title "Extilume 单轮确认" buttons {"异常", "救援", normalButton} default button 1 giving up after ((item 2 of argv) as integer)
         if gave up of answer then return "cancel"
-        if button returned of answer is "正常" then return "normal"
+        if button returned of answer is normalButton then return "normal"
         if button returned of answer is "救援" then return "rescue"
         return "abnormal"
     on error
@@ -155,10 +162,10 @@ class BatchMac(D.Mac):
                 D.require(D.digest(entry['path']) == entry['sha256'], 'responsibility-changed')
                 D.restored(D.CLOCK.load_private(entry['path']))
 
-    def visual(self, message):
+    def visual(self, message, normal_button='正常'):
         self.tick()
         seconds = max(1, (self.deadline - self.now()[0]) // D.NS)
-        process = subprocess.Popen(['/usr/bin/osascript', '-e', DIALOG, message, str(seconds)],
+        process = subprocess.Popen(['/usr/bin/osascript', '-e', DIALOG, message, str(seconds), normal_button],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         try:
             while process.poll() is None:
@@ -167,7 +174,8 @@ class BatchMac(D.Mac):
             self.tick()
             D.require(process.returncode == 0 and len(output) <= 32, 'human-dialog-failed')
             answer = output.decode().strip()
-            self.journal.append(dict(event='human-observation', answer=answer))
+            event = 'layout-adjustment' if normal_button == '已调整' else 'human-observation'
+            self.journal.append(dict(event=event, answer=answer))
             D.require(answer == 'normal', 'physical-anomaly-or-unconfirmed')
         finally:
             if process.poll() is None:
@@ -175,13 +183,21 @@ class BatchMac(D.Mac):
                 process.wait(timeout=1)
             process.stdout.close()
 
-    def read_C(self, phase):
+    @property
+    def active_C(self):
+        # Only the completed start → restore → confirm-user sequence changes the recovery target.
+        if 'expectedInitialC' in self.field and self.gate.confirmed_requests < 3:
+            return self.field['expectedInitialC']
+        return self.field['expectedC']
+
+    def read_C(self, phase, expected=None):
+        expected = D.signature(self.active_C if expected is None else expected)
         snapshots = []
         for index in (1, 2):
             self.tick(force=True)
             value = self.witness('--display-snapshot')
             D.save_new(self.bundle / f'{phase}-{index}.json', value)
-            D.require(D.signature(value) == D.signature(self.field['expectedC']), 'C-or-mode-mismatch')
+            D.require(D.signature(value) == expected, 'c-or-mode-mismatch')
             snapshots.append(value)
         inner = next(d for d in snapshots[-1]['displays'] if D.WIRE.identity_case(d['identity']) == 'builtIn')
         reply = self.witness('--internal-display-snapshot', dict(identity=inner['identityUUID'],
@@ -237,7 +253,7 @@ class BatchMac(D.Mac):
                or not all(G.process_has_exited(binding) for binding in self.gate.roles.values())):
             self.wait()
         snapshots, internal = self.read_C('exit')
-        return self.gate.verify_exit(self.field['expectedC'], self.field['internalHardwareIdentity'], snapshots, internal)
+        return self.gate.verify_exit(self.active_C, self.field['internalHardwareIdentity'], snapshots, internal)
 
     def safety_handoff(self):
         """失败后只消费尚未派发的正常退出；不重试已派发的quit或终止控制进程。"""
@@ -278,7 +294,7 @@ class BatchMac(D.Mac):
             report['softwareCVerified'] = True
             self.check_processes(None)
             self.check_records()
-            gate.verify_restoration(self.field['expectedC'], self.field['internalHardwareIdentity'], snapshots, internal,
+            gate.verify_restoration(self.active_C, self.field['internalHardwareIdentity'], snapshots, internal,
                                     self.safety_requested_at, self.now()[0], G.process_has_exited)
             self.tick()
             report['recoveryVerified'] = True
@@ -303,9 +319,12 @@ def close_gate_evidence(gate):
     return gate.stream is None or (gate.stream.eof and not getattr(gate.stream, 'connection_error', False))
 
 
-def execute(backend, gate, unattended=False):
+def execute(backend, gate, unattended=False, scope=None):
     D.require(not unattended or gate.exit_only, 'unattended-requires-exit-only')
-    result = dict(scope=UNATTENDED_EXIT_SCOPE if unattended else (EXIT_SCOPE if gate.exit_only else SCOPE), passed=False, hardwareAcceptance=False, automaticRetry=False,
+    scope = scope or (UNATTENDED_EXIT_SCOPE if unattended else EXIT_SCOPE if gate.exit_only else SCOPE)
+    new_layout = scope in CONFIRMED_C_SCOPES
+    sleep = 'sleep' in SCOPE_ACTIONS[scope]
+    result = dict(scope=scope, passed=False, hardwareAcceptance=False, automaticRetry=False,
                   processObservation='one-second-known-image-polling-with-transient-blind-spots')
     if unattended:
         result['physicalObservationPending'] = True
@@ -313,9 +332,12 @@ def execute(backend, gate, unattended=False):
         backend.tick(force=True)
         backend.read_C('preflight')
         if not unattended:
-            backend.visual('请确认开盖、已解锁，双屏画面正常且可操作。' + (
-                '本轮仅一次停用后正常退出，不请求睡眠；异常即停止。' if gate.exit_only else
-                '本轮最多两次停用、一次睡眠和一次正常退出；异常即停止。'))
+            message = '请确认开盖、已解锁，双屏画面正常且可操作。' + (
+                '本轮最多一次停用和一次正常退出，不请求睡眠；异常即停止。' if not sleep else
+                '本轮最多两次停用、一次睡眠和一次正常退出；异常即停止。')
+            if new_layout and sleep:
+                message += '进入睡眠时请按本轮约定唤醒；若刚熄屏，请继续等待。'
+            backend.visual(message)
         gate.launch_application(backend.bundle / 'state', backend.field['bootSession'])
         gate.wait_for_standby(wait=backend.wait)
         gate.request('start', lambda: gate.control_application('start')['result'] == 'accepted',
@@ -326,10 +348,22 @@ def execute(backend, gate, unattended=False):
         else:
             gate.request('restore', lambda: gate.control_application('restore')['result'] == 'accepted',
                          lambda: gate.verify_application('restore', backend.wait_application('restore')))
-            backend.read_C('confirmed-C')
-            gate.confirm_configuration_visual(wait=backend.wait)
+            if new_layout:
+                backend.read_C('restored-initial-C')
+                backend.visual('请在系统显示器设置中应用约定的新排列。调整完成后点「已调整」，脚本会核对排列是否生效。',
+                               normal_button='已调整')
+                expected_C = backend.field['expectedC']
+                backend.read_C('confirmed-C', expected=expected_C)
+                gate.confirm_configuration_visual(wait=backend.wait, new_layout=True)
+                backend.read_C('ready-to-confirm-C', expected=expected_C)
+            else:
+                backend.read_C('confirmed-C')
+                gate.confirm_configuration_visual(wait=backend.wait)
             gate.request('confirm-user', lambda: gate.control_application('confirm-user')['result'] == 'accepted',
                          lambda: gate.verify_application('confirm-user', backend.wait_application('confirm-user')))
+            if new_layout:
+                backend.read_C('post-confirmed-C')
+        if sleep:
             backend.preflight()
             before = backend.capture('before')
             backend.start_recorder()
@@ -368,8 +402,12 @@ def source_bindings(repo):
     return {str(path.relative_to(repo)): D.digest(path) for path in paths}
 
 
-def prepare(directory, exit_only=False, unattended=False):
+def prepare(directory, exit_only=False, unattended=False, scope=None):
     D.require(not unattended or exit_only, 'unattended-requires-exit-only')
+    D.require(scope is None or (scope in CONFIRMED_C_SCOPES and not exit_only and not unattended), 'invalid-prepare-scope')
+    scope = scope or (UNATTENDED_EXIT_SCOPE if unattended else EXIT_SCOPE if exit_only else SCOPE)
+    actions = SCOPE_ACTIONS[scope]
+    sleep = 'sleep' in actions
     repo = Path(__file__).resolve().parents[1]
     bundle = Path(directory).absolute()
     bundle.mkdir(mode=0o700)
@@ -399,39 +437,42 @@ def prepare(directory, exit_only=False, unattended=False):
         target = bundle / 'scripts' / name
         target.write_bytes((bundle / 'source/scripts' / name).read_bytes())
         target.chmod(0o600)
-    budget = repo / '.local/verification' / ('exit-provenance-budgets' if exit_only else 'normal-recovery-budgets')
+    budget = repo / '.local/verification' / ('normal-recovery-budgets' if sleep else 'exit-provenance-budgets')
     budget.mkdir(mode=0o700, parents=True, exist_ok=True)
     D.private_directory(budget)
     files = {str(path.relative_to(bundle)): D.digest(path) for path in bundle.rglob('*')
              if path.is_file()}
-    scope = UNATTENDED_EXIT_SCOPE if unattended else (EXIT_SCOPE if exit_only else SCOPE)
     manifest = dict(version=1, scope=scope, candidate=str(uuid.uuid4()), budgetDirectory=str(budget),
                     files=files, sources=bindings, macOS=platform.mac_ver()[0], architecture=platform.machine())
     D.save_new(bundle / 'manifest.json', manifest)
-    D.save_new(bundle / 'field.template.json', dict(approved=False, scope=scope, candidate=manifest['candidate'],
+    template = dict(approved=False, scope=scope, candidate=manifest['candidate'],
         manifestSHA256=D.digest(bundle / 'manifest.json'), probeSHA256=D.digest(probe),
         macOS=manifest['macOS'], architecture=manifest['architecture'], bootSession=None,
         expectedC=None, internalHardwareIdentity=None, records=[], daily=None,
         calibrationApplicable=False, lidOpenAndUnlocked=False, rescueOperator='user',
-        rescueActions=['normal-quit-once', 'user-takes-over'], actions=list(G.EXIT_ACTIONS if exit_only else G.ACTIONS),
-        maximumNativeDisableAttempts=1 if exit_only else 2, maximumSleepRequests=0 if exit_only else 1,
-        confirmationMethod='machine-evidence' if unattended else 'local-dialog', normalWakeReadiness=not exit_only))
+        rescueActions=['normal-quit-once', 'user-takes-over'], actions=list(actions),
+        maximumNativeDisableAttempts=2 if sleep else 1, maximumSleepRequests=1 if sleep else 0,
+        confirmationMethod='machine-evidence' if unattended else 'local-dialog', normalWakeReadiness=sleep)
+    if scope in CONFIRMED_C_SCOPES:
+        template['expectedInitialC'] = None
+    D.save_new(bundle / 'field.template.json', template)
     return dict(prepared=True, fieldReady=False, scope=scope)
 
 
 def validate_field(bundle, manifest, field):
-    unattended = manifest['scope'] == UNATTENDED_EXIT_SCOPE
-    exit_only = manifest['scope'] in (EXIT_SCOPE, UNATTENDED_EXIT_SCOPE)
-    D.require(manifest['version'] == 1 and manifest['scope'] in (SCOPE, EXIT_SCOPE, UNATTENDED_EXIT_SCOPE) and manifest['scope'] == field['scope']
+    scope = manifest['scope']
+    D.require(manifest['version'] == 1 and scope in SCOPE_ACTIONS and scope == field['scope']
               and field['approved'] is True and field['candidate'] == manifest['candidate']
               and field['manifestSHA256'] == D.digest(bundle / 'manifest.json'), 'field-authorization-required')
-    D.require(field['actions'] == list(G.EXIT_ACTIONS if exit_only else G.ACTIONS)
-              and type(field['maximumNativeDisableAttempts']) is int and field['maximumNativeDisableAttempts'] == (1 if exit_only else 2)
-              and type(field['maximumSleepRequests']) is int and field['maximumSleepRequests'] == (0 if exit_only else 1)
-              and field['confirmationMethod'] == ('machine-evidence' if unattended else 'local-dialog')
+    actions = SCOPE_ACTIONS[scope]
+    sleep = 'sleep' in actions
+    D.require(field['actions'] == list(actions)
+              and type(field['maximumNativeDisableAttempts']) is int and field['maximumNativeDisableAttempts'] == (2 if sleep else 1)
+              and type(field['maximumSleepRequests']) is int and field['maximumSleepRequests'] == (1 if sleep else 0)
+              and field['confirmationMethod'] == ('machine-evidence' if scope == UNATTENDED_EXIT_SCOPE else 'local-dialog')
               and field['rescueOperator'] == 'user' and field['rescueActions'] == ['normal-quit-once', 'user-takes-over']
               and field['calibrationApplicable'] is True and field['lidOpenAndUnlocked'] is True
-              and field['daily'] is None and field.get('normalWakeReadiness') is (not exit_only), 'field-handoff-or-limits-missing')
+              and field['daily'] is None and field.get('normalWakeReadiness') is sleep, 'field-handoff-or-limits-missing')
     D.require(field['macOS'] == manifest['macOS'] == platform.mac_ver()[0]
               and field['architecture'] == manifest['architecture'] == platform.machine(), 'environment-changed')
     D.require(uuid.UUID(field['bootSession']).int != 0
@@ -439,7 +480,15 @@ def validate_field(bundle, manifest, field):
               and type(field['internalHardwareIdentity']['registryEntryID']) is int
               and field['internalHardwareIdentity']['registryEntryID'] > 0, 'invalid-internal-proof')
     D.validate_record_inventory(field)
-    D.signature(field['expectedC'])
+    expected = D.signature(field['expectedC'])
+    if scope in CONFIRMED_C_SCOPES:
+        D.require(isinstance(field.get('expectedInitialC'), dict), 'distinct-confirmed-c-required')
+        initial = D.signature(field['expectedInitialC'])
+        D.require(initial != expected, 'distinct-confirmed-c-required')
+        D.require(all(initial[role][key] == expected[role][key] for role in initial
+                      for key in ('identity', 'main', 'mode', 'rotation')), 'confirmed-c-identity-or-mode-changed')
+    else:
+        D.require('expectedInitialC' not in field, 'unapproved-initial-c')
     D.require(all('..' not in Path(name).parts and not Path(name).is_absolute() for name in manifest['files']),
               'invalid-candidate-path')
     required = {'Extilume.app/Contents/MacOS/Extilume', 'bin/extilume-probe'} | {'scripts/' + name for name in TOOLS}
@@ -458,7 +507,12 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     prep = commands.add_parser('prepare', help='构建并冻结隔离候选，不启动App或改变显示')
     prep.add_argument('--directory', required=True)
-    prep.add_argument('--exit-only', action='store_true', help='独立冻结一次停用、一次正常退出、零睡眠的诊断候选')
+    scopes = prep.add_mutually_exclusive_group()
+    scopes.add_argument('--exit-only', action='store_true', help='独立冻结一次停用、一次正常退出、零睡眠的诊断候选')
+    scopes.add_argument('--confirmed-c-sleep', dest='scope', action='store_const', const=CONFIRMED_C_SLEEP_SCOPE,
+                        help='冻结确认新C、睡眠唤醒后正常退出的候选')
+    scopes.add_argument('--confirmed-c-exit', dest='scope', action='store_const', const=CONFIRMED_C_EXIT_SCOPE,
+                        help='冻结确认新C后直接退出、零睡眠的候选')
     prep.add_argument('--unattended', action='store_true', help='仅用于零睡眠退出机器证据，不记录人工画面确认')
     run = commands.add_parser('run', help='执行已有授权的固定正常单轮，不包含故障注入或补轮')
     run.add_argument('--bundle', required=True)
@@ -468,8 +522,14 @@ def main(argv=None):
     try:
         if args.command == 'prepare':
             D.require(not args.unattended or args.exit_only, 'unattended-requires-exit-only')
-            print(json.dumps(prepare(args.directory, exit_only=True, unattended=True) if args.unattended else
-                             prepare(args.directory, exit_only=True) if args.exit_only else prepare(args.directory)))
+            options = {}
+            if args.scope is not None:
+                options['scope'] = args.scope
+            if args.exit_only:
+                options['exit_only'] = True
+            if args.unattended:
+                options['unattended'] = True
+            print(json.dumps(prepare(args.directory, **options)))
             return 0
         if not sys.stdin.isatty():
             print('现场执行需要保持开启的交互终端；未领取额度或执行动作。', file=sys.stderr)
@@ -488,10 +548,12 @@ def main(argv=None):
         app = bundle / 'Extilume.app/Contents/MacOS/Extilume'
         binaries = {role: dict(executable=str(app), sha256=manifest['files']['Extilume.app/Contents/MacOS/Extilume'])
                     for role in G.ROLES}
+        scope = manifest['scope']
         gate = G.RecoveryBatchGate(manifest['budgetDirectory'], manifest['candidate'], field_digest, binaries,
                                   lambda: D.CLOCK.native_bounds(D.CLOCK.native_sample())[1],
-                                  normal_wake_readiness=field['normalWakeReadiness'], exit_only=field['scope'] in (EXIT_SCOPE, UNATTENDED_EXIT_SCOPE))
-        result = execute(BatchMac(bundle, field, gate), gate, unattended=field['scope'] == UNATTENDED_EXIT_SCOPE)
+                                  normal_wake_readiness=field['normalWakeReadiness'], exit_only=scope in EXIT_SCOPES,
+                                  confirmed_c_exit=scope == CONFIRMED_C_EXIT_SCOPE)
+        result = execute(BatchMac(bundle, field, gate), gate, unattended=scope == UNATTENDED_EXIT_SCOPE, scope=scope)
         D.save_new(bundle / 'result.json', result)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         if not result['pipeEOF']:

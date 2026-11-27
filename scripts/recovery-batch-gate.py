@@ -20,6 +20,7 @@ spec.loader.exec_module(D)
 
 ACTIONS = ('start', 'restore', 'confirm-user', 'sleep', 'stop')
 EXIT_ACTIONS = ('start', 'stop')
+CONFIRMED_C_EXIT_ACTIONS = ('start', 'restore', 'confirm-user', 'stop')
 ROLES = ('app', 'owner', 'helper')
 LIFECYCLE_STAGES = frozenset("""
 sleepRequested sleepWaitFinished powerAcknowledged systemHasPoweredOn firstConnectionInvalidation restorationStarted
@@ -404,12 +405,15 @@ class LifecyclePipe:
 
 
 class RecoveryBatchGate:
-    def __init__(self, budget_directory, candidate, field_digest, binaries, now, read_process=None, normal_wake_readiness=False, exit_only=False):
+    def __init__(self, budget_directory, candidate, field_digest, binaries, now, read_process=None, normal_wake_readiness=False, exit_only=False, confirmed_c_exit=False):
         D.require(type(normal_wake_readiness) is bool, 'invalid-normal-wake-readiness')
         D.require(type(exit_only) is bool and not (exit_only and normal_wake_readiness), 'invalid-exit-only')
+        D.require(type(confirmed_c_exit) is bool and not (confirmed_c_exit and (exit_only or normal_wake_readiness)),
+                  'invalid-confirmed-c-exit')
         self.normal_wake_readiness = normal_wake_readiness
         self.exit_only = exit_only
-        self.actions = EXIT_ACTIONS if exit_only else ACTIONS
+        self.confirmed_c_exit = confirmed_c_exit
+        self.actions = CONFIRMED_C_EXIT_ACTIONS if confirmed_c_exit else (EXIT_ACTIONS if exit_only else ACTIONS)
         D.require(set(binaries) == set(ROLES), 'missing-role-binary')
         self.binaries = {role: dict(binding) for role, binding in binaries.items()}
         for binding in self.binaries.values():
@@ -465,7 +469,7 @@ class RecoveryBatchGate:
             self._latch_stop()
             raise
 
-    def confirm_configuration_visual(self, spawn=subprocess.Popen, wait=lambda: time.sleep(.05)):
+    def confirm_configuration_visual(self, spawn=subprocess.Popen, wait=lambda: time.sleep(.05), new_layout=False):
         process = None
         try:
             self.tick()
@@ -476,7 +480,7 @@ class RecoveryBatchGate:
             self.configuration_dialog_started = True
             self.journal.append(dict(event='consume-before-configuration-dialog'))
             remaining = max(1, min(180, (self.deadline - self.last_time) // D.NS))
-            process = spawn(['/usr/bin/osascript', '-e', D.CONFIRM_DIALOG, 'before', str(remaining)],
+            process = spawn(['/usr/bin/osascript', '-e', D.CONFIRM_DIALOG, 'new-layout' if new_layout else 'before', str(remaining)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             while process.poll() is None:
                 self.tick()
@@ -581,7 +585,7 @@ class RecoveryBatchGate:
             self.native_budget_directory = path
             with D.CLOCK.private_file(path / 'policy.json', create=True) as output:
                 policy = dict(bootSession=boot_session, started=self.started, deadline=self.deadline)
-                if self.exit_only:
+                if self.exit_only or self.confirmed_c_exit:
                     policy['exitOnly'] = True
                 if self.normal_wake_readiness:
                     policy['normalWakeReadiness'] = True
@@ -649,7 +653,7 @@ class RecoveryBatchGate:
             observed['recoveryTopology'] = dict(counts)
         self.native_events.append(event)
         self.journal.append(observed)
-        D.require(not self.exit_only or stage not in {
+        D.require(not (self.exit_only or self.confirmed_c_exit) or stage not in {
             'sleepRequested', 'sleepWaitFinished', 'powerAcknowledged', 'powerAcknowledgementStarted',
             'powerAcknowledgementFinished', 'systemHasPoweredOn', 'wakeTopologyCheckStarted',
             'wakeTopologyWaiting', 'wakeTopologyReady', 'wakeTopologyRejected'}, 'exit-only-power-event')
@@ -674,7 +678,7 @@ class RecoveryBatchGate:
             self.journal.append(dict(event='native-disable-observed', count=self.native_disable_count))
             first = (self.native_disable_count == 1 and self.next_action == 1
                      and self.requested_at is not None and at >= self.requested_at)
-            reapply = (not self.exit_only and self.native_disable_count == 2 and self.next_action == 4
+            reapply = (not (self.exit_only or self.confirmed_c_exit) and self.native_disable_count == 2 and self.next_action == 4
                        and self.wake is not None and at >= self.wake)
             D.require(event['role'] == 'controller' and event.get('operation') == 'disable'
                       and not was_pending and (first or reapply), 'native-disable-outside-budget')
@@ -823,7 +827,7 @@ class RecoveryBatchGate:
     def observe_wake(self, at):
         try:
             self.tick()
-            D.require(not self.exit_only, 'exit-only-power-event')
+            D.require(not (self.exit_only or self.confirmed_c_exit), 'exit-only-power-event')
             D.require(self.sleep_request_at is not None and self.wake is None
                       and type(at) is int and self.sleep_request_at <= at <= self.last_time,
                       'invalid-wake-boundary')
@@ -839,7 +843,7 @@ class RecoveryBatchGate:
     def observe_power(self, event, boot_session):
         try:
             self.tick()
-            D.require(not self.exit_only, 'exit-only-power-event')
+            D.require(not (self.exit_only or self.confirmed_c_exit), 'exit-only-power-event')
             D.require(self.next_action == 4 and self.power_event is None and self.sleep_request_at is not None,
                       'unexpected-power-event')
             sleep = D.CLOCK.uint(event['willSleepAtNanoseconds'])
@@ -858,7 +862,7 @@ class RecoveryBatchGate:
     def verify_sleep(self, before, after, evidence, reply, probe_sha256):
         try:
             self.tick()
-            D.require(not self.exit_only, 'exit-only-power-event')
+            D.require(not (self.exit_only or self.confirmed_c_exit), 'exit-only-power-event')
             D.require(self.inflight and self.verifying and self.next_action == 4 and self.power_event is not None
                       and self.wake is not None, 'sleep-checkpoint-order')
             assessment = D.CLOCK.compare(before, after, evidence)

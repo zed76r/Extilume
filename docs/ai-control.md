@@ -18,7 +18,7 @@ APP=/Applications/Extilume.app
 
 2026-11-06结构化回复已通过52项Swift定向测试与Release构建，包含状态序列化、旧回复兼容、拒绝权限、模式意图与已应用模式不一致。该增量目前仅在源码和本地构建，安装版保持原状。
 
-`--allow-display-write` 是调用方的显式声明，不代替用户授权。返回 `accepted` 仅代表操作已受理，不代表显示已经生效；后续读 `status`，仍需真实画面验收。`unavailable` 表示当前菜单不可执行。连接恢复涉及人工确认时返回 `human-confirmation-required`，不自动作出物理连接声明。
+`--allow-display-write` 是调用方的显式声明，不代替用户授权。返回 `accepted` 仅代表操作已受理，不代表显示已经生效；后续读 `status`，仍需真实画面验收。`quit` 先生成受理回复，再在主队列启动正常恢复退出；排队时暂停新的菜单动作，退出完成仍以独立终验为准。`unavailable` 表示当前菜单不可执行。连接恢复涉及人工确认时返回 `human-confirmation-required`，不自动作出物理连接声明。
 
 传输超时或报错后不自动重试写入，先读状态；超时不意味着操作没有执行。工具不清保护锁、不执行记录结清，也不提供强制开关；`quit`是正常退出请求，仍须核对实际退出和恢复结果。App 必须已运行支持接口的版本；命令默认连接 `com.extilume.development`，可用 `--bundle-id` 指定另一个已运行构建。
 

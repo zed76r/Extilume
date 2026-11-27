@@ -20,6 +20,12 @@ FIX = G.D.load_tool('test_calibrate_recovery_clock')
 SNAP = G.D.load_tool('test_diagnose_recovery_baseline')
 
 
+def adjusted_snapshot():
+    snapshot = SNAP.snapshot()
+    snapshot['displays'][1]['originY'] = 120
+    return snapshot
+
+
 class CleanupEvidenceTests(unittest.TestCase):
     def test_diagnostic_close_failure_preserves_original_native_fault(self):
         def fault(): raise RuntimeError('native-fault')
@@ -320,13 +326,16 @@ class BatchEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'invalid-topology-counts'):
                 self.gate.tick()
 
-    def fixed_round(self, stop_fault=False, mutate_receipt=lambda receipt: None, keep_helper=False, exit_only=False, unattended=False):
+    def fixed_round(self, stop_fault=False, mutate_receipt=lambda receipt: None, keep_helper=False, exit_only=False,
+                    unattended=False, new_c=False, confirmed_c_exit=False, mismatch=False,
+                    first_cancel=False, second_timeout=False, changed_during_final=False):
         self.pipe.close()
-        if exit_only:
+        if exit_only or new_c:
             binaries = self.gate.binaries
             self.gate.close()
             self.gate = G.RecoveryBatchGate(self.root, str(uuid.uuid4()), 'a'*64, binaries,
-                lambda: self.time, lambda pid: self.processes[pid], exit_only=True)
+                lambda: self.time, lambda pid: self.processes[pid], exit_only=exit_only,
+                confirmed_c_exit=confirmed_c_exit, normal_wake_readiness=new_c and not confirmed_c_exit)
         self.gate.roles.clear()
         os.close(self.writer)
         self.writer = None
@@ -340,6 +349,8 @@ class BatchEvidenceTests(unittest.TestCase):
         backend.bundle, backend.gate, backend.journal = self.root, self.gate, self.gate.journal
         backend.field = dict(bootSession=FIX.SESSION, expectedC=snapshot,
                              internalHardwareIdentity=hardware, records=[])
+        if new_c:
+            backend.field.update(expectedInitialC=snapshot, expectedC=adjusted_snapshot())
         backend.safety_deadline = backend.last_scan = None
         backend.registered_roles, backend.children = set(), {}
         backend.now = lambda: (self.time, self.time)
@@ -354,9 +365,24 @@ class BatchEvidenceTests(unittest.TestCase):
             backend.tick()
             time.sleep(.001)
         backend.wait = wait
-        backend.visual = lambda message: calls.append('visual')
         backend.preflight = lambda: calls.append('sleep-preflight')
-        backend.read_C = lambda phase: (calls.append(phase), ([snapshot, snapshot], internal))[1]
+        current = [snapshot]
+        def visual(message, normal_button=None):
+            if normal_button is None:
+                calls.append('visual')
+                return
+            self.assertEqual(normal_button, '已调整')
+            calls.append('adjustment-dialog')
+            if first_cancel:
+                raise RuntimeError('physical-anomaly-or-unconfirmed')
+            current[0] = snapshot if mismatch else adjusted_snapshot()
+        backend.visual = visual
+        def read_c(phase, expected=None):
+            calls.append(phase)
+            target = expected if expected is not None else (backend.active_C if new_c else snapshot)
+            G.D.require(G.D.signature(current[0]) == G.D.signature(target), 'c-or-mode-mismatch')
+            return [current[0], current[0]], internal
+        backend.read_C = read_c
         backend.start_recorder = lambda: calls.append('recorder-ready')
         backend.capture = lambda name: FIX.capture(100, 100)
         def launch(directory, boot):
@@ -393,9 +419,11 @@ class BatchEvidenceTests(unittest.TestCase):
                 self.emit([(40, 'configurationConfirmationStarted'), (41, 'configurationConfirmationFinished')])
             elif command == 'quit':
                 self.time = 1601
-                inner, external = snapshot['displays']
-                layout = dict(main=inner['identityUUID'], origins=[inner['identityUUID'], dict(x=0, y=0),
-                              external['identityUUID'], dict(x=1728, y=0)])
+                if new_c and self.gate.confirmed_requests < 3:
+                    current[0] = snapshot
+                inner, external = current[0]['displays']
+                layout = dict(main=inner['identityUUID'], origins=[inner['identityUUID'], dict(x=inner['originX'], y=inner['originY']),
+                              external['identityUUID'], dict(x=external['originX'], y=external['originY'])])
                 expectation = dict(session=str(uuid.uuid4()), generation=3, baseline=layout,
                     internalIdentity=inner['identityUUID'], numericIDHint=inner['id'], hardware=hardware)
                 record = dict(session=expectation['session'], generation=3, baseline=layout, phase='restored',
@@ -426,8 +454,11 @@ class BatchEvidenceTests(unittest.TestCase):
         backend.capture = capture
         def sleep_once():
             self.time = 1600
-            self.emit([(190, 'sleepRequested'), (1415, 'systemHasPoweredOn'), (1420, 'restorationStarted'),
-                       (1421, 'restorationVerified'), (1430, 'disableStarted'), (1440, 'disableFinished')])
+            events = ([(190, 'sleepRequested'), (1415, 'systemHasPoweredOn'), (1420, 'wakeTopologyReady'),
+                       (1421, 'pauseVerificationFinished')] if new_c else
+                      [(190, 'sleepRequested'), (1415, 'systemHasPoweredOn'), (1420, 'restorationStarted'),
+                       (1421, 'restorationVerified')])
+            self.emit(events + [(1430, 'disableStarted'), (1440, 'disableFinished')])
             self.gate.observe_power(FIX.evidence()['intervals'][0]['powerEvent'], FIX.SESSION)
         backend.sleep_once = sleep_once
         backend.sleep_and_verify = lambda before: self.gate.verify_sleep(before, FIX.capture(1000, 200), FIX.evidence(),
@@ -436,17 +467,27 @@ class BatchEvidenceTests(unittest.TestCase):
         inner = snapshot['displays'][0]
         internal = dict(state={'_0': dict(id=inner['id'], identityUUID=inner['identityUUID'], reportedIdentityUUID=inner['identityUUID'],
                          isBuiltIn=True, isActive=True, isOnline=True, hardwareIdentity=hardware)})
-        backend.exit_and_verify = lambda: self.gate.verify_exit(snapshot, hardware, [snapshot, snapshot], internal,
+        backend.exit_and_verify = lambda: self.gate.verify_exit(backend.active_C if new_c else snapshot, hardware,
+                                                               [current[0], current[0]], internal,
                                                                lambda binding: binding['pid'] not in self.processes)
         control = self.gate.control_application
         def confirm(**kwargs):
+            if new_c:
+                self.assertTrue(kwargs.get('new_layout'))
+                calls.append('new-layout-dialog')
+                if second_timeout:
+                    raise RuntimeError('human-dialog-failed')
+                if changed_during_final:
+                    current[0] = snapshot
             self.gate.configuration_visual_at = self.time
             return True
         with patch.object(self.gate, 'launch_application', launch), \
              patch.object(self.gate, 'control_application', lambda action, *a: control(action, run)), \
              patch.object(self.gate, 'confirm_configuration_visual', confirm), \
+             patch.object(R.subprocess, 'run', side_effect=run), \
              patch.object(G, 'process_has_exited', side_effect=lambda binding: binding['pid'] not in self.processes):
-            result = R.execute(backend, self.gate, unattended=unattended)
+            scope = (R.CONFIRMED_C_EXIT_SCOPE if confirmed_c_exit else R.CONFIRMED_C_SLEEP_SCOPE) if new_c else None
+            result = R.execute(backend, self.gate, unattended=unattended, scope=scope) if new_c else R.execute(backend, self.gate, unattended=unattended)
         return result
 
     def test_fixed_entry_runs_real_gate_pipe_sleep_and_exit_validators_without_hardware(self):
@@ -456,6 +497,92 @@ class BatchEvidenceTests(unittest.TestCase):
         self.assertEqual(result['nativeDisableObserved'], 2)
         self.assertIsNone(self.pipe.fd)
         self.assertTrue(self.gate.application_process.stdout.closed)
+
+    def test_confirmed_c_direct_exit_keeps_user_layout_without_sleep(self):
+        result = self.fixed_round(new_c=True, confirmed_c_exit=True)
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['scope'], R.CONFIRMED_C_EXIT_SCOPE)
+        self.assertEqual((result['consumedRequests'], result['confirmedRequests'], result['nativeDisableObserved']), (4, 4, 1))
+        self.assertEqual([c for c in self.round_calls if c in ('apply-externalOnly', 'restore-for-configuration',
+                         'confirm-configuration', 'quit')],
+                         ['apply-externalOnly', 'restore-for-configuration', 'confirm-configuration', 'quit'])
+        self.assertEqual([c for c in self.round_calls if c in ('preflight', 'restored-initial-C', 'adjustment-dialog',
+                         'confirmed-C', 'new-layout-dialog', 'ready-to-confirm-C', 'confirm-configuration', 'post-confirmed-C')],
+                         ['preflight', 'restored-initial-C', 'adjustment-dialog', 'confirmed-C', 'new-layout-dialog',
+                          'ready-to-confirm-C', 'confirm-configuration', 'post-confirmed-C'])
+        self.assertNotIn('recorder-ready', self.round_calls)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+        self.assertFalse((self.gate.native_budget_directory / 'wake-authorized.json').exists())
+
+    def test_confirmed_c_sleep_uses_adjusted_layout_through_wake_and_exit(self):
+        result = self.fixed_round(new_c=True)
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['scope'], R.CONFIRMED_C_SLEEP_SCOPE)
+        self.assertEqual((result['consumedRequests'], result['confirmedRequests'], result['nativeDisableObserved']), (5, 5, 2))
+        self.assertEqual([c for c in self.round_calls if c in ('restored-initial-C', 'adjustment-dialog', 'confirmed-C',
+                         'new-layout-dialog', 'ready-to-confirm-C', 'confirm-configuration', 'post-confirmed-C')],
+                         ['restored-initial-C', 'adjustment-dialog', 'confirmed-C', 'new-layout-dialog',
+                          'ready-to-confirm-C', 'confirm-configuration', 'post-confirmed-C'])
+        self.assertIn('recorder-ready', self.round_calls)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_confirmed_c_mismatch_stops_before_confirm_and_safety_uses_initial(self):
+        result = self.fixed_round(new_c=True, confirmed_c_exit=True, mismatch=True)
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['stopReason'], 'c-or-mode-mismatch')
+        self.assertNotIn('confirm-configuration', self.round_calls)
+        self.assertEqual(result['confirmedRequests'], 2)
+        self.assertNotIn('new-layout-dialog', self.round_calls)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+        self.assertTrue(result['safetyHandoff']['recoveryVerified'], result)
+
+    def assert_confirmation_failure(self, direct, **failure):
+        result = self.fixed_round(new_c=True, confirmed_c_exit=direct, **failure)
+        self.assertFalse(result['passed'], result)
+        self.assertEqual(result['confirmedRequests'], 2)
+        self.assertNotIn('confirm-configuration', self.round_calls)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+        self.assertTrue(result['safetyHandoff']['recoveryVerified'], result)
+        return result
+
+    def test_confirmed_c_sleep_unchanged_layout_never_opens_final_dialog(self):
+        self.assert_confirmation_failure(False, mismatch=True)
+        self.assertNotIn('new-layout-dialog', self.round_calls)
+
+    def test_confirmed_c_direct_first_dialog_cancel_stops(self):
+        self.assert_confirmation_failure(True, first_cancel=True)
+        self.assertNotIn('confirmed-C', self.round_calls)
+        self.assertNotIn('new-layout-dialog', self.round_calls)
+
+    def test_confirmed_c_sleep_first_dialog_cancel_stops(self):
+        self.assert_confirmation_failure(False, first_cancel=True)
+        self.assertNotIn('confirmed-C', self.round_calls)
+        self.assertNotIn('new-layout-dialog', self.round_calls)
+
+    def test_confirmed_c_direct_final_dialog_timeout_stops(self):
+        self.assert_confirmation_failure(True, second_timeout=True)
+        self.assertIn('new-layout-dialog', self.round_calls)
+        self.assertNotIn('ready-to-confirm-C', self.round_calls)
+
+    def test_confirmed_c_sleep_final_dialog_timeout_stops(self):
+        self.assert_confirmation_failure(False, second_timeout=True)
+        self.assertIn('new-layout-dialog', self.round_calls)
+        self.assertNotIn('ready-to-confirm-C', self.round_calls)
+
+    def test_confirmed_c_direct_layout_change_during_final_dialog_stops(self):
+        self.assert_confirmation_failure(True, changed_during_final=True)
+        self.assertIn('ready-to-confirm-C', self.round_calls)
+
+    def test_confirmed_c_sleep_layout_change_during_final_dialog_stops(self):
+        self.assert_confirmation_failure(False, changed_during_final=True)
+        self.assertIn('ready-to-confirm-C', self.round_calls)
+
+    def test_confirmed_c_fault_after_confirmation_verifies_new_layout(self):
+        result = self.fixed_round(new_c=True, confirmed_c_exit=True, stop_fault=True)
+        self.assertEqual(result['stopReason'], 'native-fault')
+        self.assertEqual(result['confirmedRequests'], 3)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+        self.assertTrue(result['safetyHandoff']['recoveryVerified'], result)
 
     def test_exit_only_runs_start_then_quit_and_independent_restoration_without_sleep(self):
         result = self.fixed_round(exit_only=True)
@@ -578,6 +705,35 @@ class BatchEvidenceTests(unittest.TestCase):
 
 
 class IndependentWakeObservationTests(unittest.TestCase):
+    def test_confirmed_c_readback_requires_both_snapshots_and_switches_only_after_confirmation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backend = R.BatchMac.__new__(R.BatchMac)
+            backend.bundle = Path(directory)
+            initial, confirmed = SNAP.snapshot(), adjusted_snapshot()
+            hardware = dict(bootSession=FIX.SESSION, registryEntryID=1)
+            backend.field = dict(expectedInitialC=initial, expectedC=confirmed, internalHardwareIdentity=hardware)
+            backend.gate = SimpleNamespace(confirmed_requests=2)
+            backend.tick = lambda **kwargs: None
+            inner = initial['displays'][0]
+            internal = dict(state={'_0': dict(id=inner['id'], identityUUID=inner['identityUUID'],
+                reportedIdentityUUID=inner['identityUUID'], isBuiltIn=True, isActive=True, isOnline=True,
+                hardwareIdentity=hardware)})
+            def read_with(snapshots):
+                values = iter(snapshots)
+                backend.witness = lambda command, *args: next(values) if command == '--display-snapshot' else internal
+            self.assertEqual(backend.active_C, initial)
+            read_with([initial, initial])
+            backend.read_C('initial')
+            read_with([confirmed, confirmed])
+            backend.read_C('confirmed', expected=confirmed)
+            read_with([confirmed, initial])
+            with self.assertRaisesRegex(RuntimeError, 'c-or-mode-mismatch'):
+                backend.read_C('mismatch', expected=confirmed)
+            backend.gate.confirmed_requests = 3
+            self.assertEqual(backend.active_C, confirmed)
+            read_with([confirmed, confirmed])
+            backend.read_C('after')
+
     def test_snapshot_is_retained_before_reapplication_wait_can_fail(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -817,6 +973,63 @@ class FieldBindingTests(unittest.TestCase):
                           maximumSleepRequests=0, normalWakeReadiness=False)
         with self.assertRaisesRegex(RuntimeError, 'field-authorization-required'):
             R.validate_field(self.bundle, self.manifest, self.field)
+
+    def confirmed_c_field(self, direct=False):
+        scope = R.CONFIRMED_C_EXIT_SCOPE if direct else R.CONFIRMED_C_SLEEP_SCOPE
+        self.manifest['scope'] = scope
+        (self.bundle / 'manifest.json').write_text(json.dumps(self.manifest))
+        self.field.update(scope=scope, manifestSHA256=G.D.digest(self.bundle / 'manifest.json'),
+                          expectedInitialC=SNAP.snapshot(), expectedC=adjusted_snapshot(),
+                          actions=list(G.CONFIRMED_C_EXIT_ACTIONS if direct else G.ACTIONS),
+                          maximumNativeDisableAttempts=1 if direct else 2,
+                          maximumSleepRequests=0 if direct else 1, normalWakeReadiness=not direct)
+
+    def test_confirmed_c_scopes_bind_distinct_layout_and_exact_limits(self):
+        for direct in (False, True):
+            with self.subTest(direct=direct):
+                self.confirmed_c_field(direct)
+                with patch.object(R.subprocess, 'Popen', side_effect=AssertionError('no process')):
+                    R.validate_field(self.bundle, self.manifest, self.field)
+                    for replacement in (dict(confirmationMethod='machine-evidence'),
+                                        dict(actions=list(G.ACTIONS if direct else G.CONFIRMED_C_EXIT_ACTIONS)),
+                                        dict(maximumNativeDisableAttempts=2 if direct else 1),
+                                        dict(maximumSleepRequests=1 if direct else 0),
+                                        dict(normalWakeReadiness=direct)):
+                        with self.subTest(replacement=replacement), self.assertRaises(RuntimeError):
+                            R.validate_field(self.bundle, self.manifest, dict(self.field, **replacement))
+
+    def test_confirmed_c_rejects_missing_same_or_changed_display_properties(self):
+        for direct in (False, True):
+            self.confirmed_c_field(direct)
+            for change in ('missing', 'same', 'identity', 'mode', 'rotation', 'initial-main'):
+                field = copy.deepcopy(self.field)
+                if change == 'missing':
+                    del field['expectedInitialC']
+                elif change == 'same':
+                    field['expectedC'] = copy.deepcopy(field['expectedInitialC'])
+                elif change == 'identity':
+                    field['expectedC']['displays'][1]['identityUUID'] = str(uuid.uuid4())
+                elif change == 'mode':
+                    field['expectedC']['displays'][1]['mode']['width'] += 1
+                elif change == 'rotation':
+                    field['expectedC']['displays'][1]['rotation'] = 90
+                else:
+                    field['expectedInitialC']['displays'][0]['isMain'] = False
+                    field['expectedInitialC']['displays'][1]['isMain'] = True
+                with self.subTest(direct=direct, change=change), self.assertRaises(RuntimeError):
+                    R.validate_field(self.bundle, self.manifest, field)
+
+    def test_old_scopes_reject_expected_initial_c(self):
+        for scope in (R.SCOPE, R.EXIT_SCOPE, R.UNATTENDED_EXIT_SCOPE):
+            if scope != R.SCOPE:
+                self.exit_field()
+                if scope == R.UNATTENDED_EXIT_SCOPE:
+                    self.manifest['scope'] = scope
+                    (self.bundle / 'manifest.json').write_text(json.dumps(self.manifest))
+                    self.field.update(scope=scope, confirmationMethod='machine-evidence',
+                                      manifestSHA256=G.D.digest(self.bundle / 'manifest.json'))
+            with self.subTest(scope=scope), self.assertRaises(RuntimeError):
+                R.validate_field(self.bundle, self.manifest, dict(self.field, expectedInitialC=SNAP.snapshot()))
 
     def test_unattended_scope_requires_machine_method_and_exact_exit_limits(self):
         self.exit_field()

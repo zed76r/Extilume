@@ -292,9 +292,10 @@ class BatchGateTests(unittest.TestCase):
         directory = Path(self.gate.prepare_native_budget(str(uuid.uuid4()))['EXTILUME_RECOVERY_BATCH_DIRECTORY'])
         self.assertIs(json.loads((directory/'policy.json').read_text())['normalWakeReadiness'], True)
 
-    def exit_gate(self):
+    def exit_gate(self, confirmed_c_exit=False):
         gate = G.RecoveryBatchGate(self.root, str(uuid.uuid4()), 'a'*64, self.binaries,
-                                   lambda: self.time, lambda pid: self.processes[pid], exit_only=True)
+                                   lambda: self.time, lambda pid: self.processes[pid],
+                                   exit_only=not confirmed_c_exit, confirmed_c_exit=confirmed_c_exit)
         self.addCleanup(gate.close)
         for role, pid in zip(G.ROLES, (10, 11, 12)):
             gate.bind(role, self.processes[pid])
@@ -360,6 +361,57 @@ class BatchGateTests(unittest.TestCase):
     def test_exit_only_configuration_is_strict(self):
         for options in (dict(exit_only=1), dict(exit_only=True, normal_wake_readiness=True)):
             with self.subTest(options=options), self.assertRaisesRegex(RuntimeError, 'invalid-exit-only'):
+                G.RecoveryBatchGate(self.root, str(uuid.uuid4()), 'a'*64, self.binaries, lambda: self.time, **options)
+
+    def test_confirmed_c_exit_sequence_and_native_policy(self):
+        gate = self.exit_gate(confirmed_c_exit=True)
+        self.assertTrue(gate.confirmed_c_exit)
+        self.assertEqual(gate.actions, G.CONFIRMED_C_EXIT_ACTIONS)
+        roles, gate.roles = gate.roles, {}
+        directory = Path(gate.prepare_native_budget(str(uuid.uuid4()))['EXTILUME_RECOVERY_BATCH_DIRECTORY'])
+        self.assertIs(json.loads((directory/'policy.json').read_text())['exitOnly'], True)
+        gate.roles = roles
+        for action in ('start', 'restore'):
+            gate.request(action, lambda: True, lambda: True)
+        def spawn(args, **kwargs):
+            self.assertEqual(args[-2], 'new-layout')
+            self.assertIn('系统读回已确认约定的新布局 C 生效', args[2])
+            return self.dialog_fixture()
+        self.assertTrue(gate.confirm_configuration_visual(spawn=spawn, new_layout=True))
+        for action in ('confirm-user', 'stop'):
+            gate.request(action, lambda: True, lambda: True)
+        self.assertEqual(gate.confirmed_requests, 4)
+        self.assertFalse((directory/'wake-authorized.json').exists())
+        with self.assertRaisesRegex(RuntimeError, 'action-order-or-quota'):
+            gate.request('start', lambda: self.fail('must not dispatch'), lambda: True)
+
+    def test_confirmed_c_exit_rejects_power_and_second_disable(self):
+        for action in ('start', 'sleep', 'stop'):
+            with self.subTest(action=action):
+                gate = self.exit_gate(confirmed_c_exit=True)
+                gate.request('start', lambda: True, lambda: True)
+                with self.assertRaisesRegex(RuntimeError, 'action-order-or-quota'):
+                    gate.request(action, lambda: self.fail('must not dispatch'), lambda: True)
+        for call in ('wake', 'power', 'sleep', 'stage', 'second-disable'):
+            with self.subTest(call=call):
+                gate = self.exit_gate(confirmed_c_exit=True)
+                gate.request('start', lambda: True, lambda: True)
+                gate.native_disable_count = 1
+                event = dict(type='internal-lifecycle', clock='mach_continuous_time/ns', role='controller',
+                             stage='sleepRequested' if call == 'stage' else 'disableStarted',
+                             continuousNs=0, operation='disable')
+                operations = {'wake': lambda: gate.observe_wake(0),
+                              'power': lambda: gate.observe_power({}, str(uuid.uuid4())),
+                              'sleep': lambda: gate.verify_sleep({}, {}, {}, {}, ''),
+                              'stage': lambda: gate._record_lifecycle(event),
+                              'second-disable': lambda: gate._record_lifecycle(event)}
+                with self.assertRaisesRegex(RuntimeError, 'exit-only-power-event|native-disable-outside-budget'):
+                    operations[call]()
+
+    def test_confirmed_c_exit_configuration_is_strict(self):
+        for options in (dict(confirmed_c_exit=1), dict(confirmed_c_exit=True, exit_only=True),
+                        dict(confirmed_c_exit=True, normal_wake_readiness=True)):
+            with self.subTest(options=options), self.assertRaisesRegex(RuntimeError, 'invalid-confirmed-c-exit'):
                 G.RecoveryBatchGate(self.root, str(uuid.uuid4()), 'a'*64, self.binaries, lambda: self.time, **options)
 
     def test_normal_readiness_keeps_original_wake_and_absolute_deadline(self):

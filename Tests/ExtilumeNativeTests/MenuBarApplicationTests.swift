@@ -21,17 +21,40 @@ final class MenuBarApplicationTests: XCTestCase {
         XCTAssertEqual(session.confirmations, 1)
     }
 
-    func testAutomationQuitRequestsNormalTerminationOnlyAfterAuthorization() async throws {
+    func testAutomationQuitRepliesBeforeRequestingNormalTermination() async throws {
         let session = ModeSession()
         var terminations = 0
         let delegate = MenuBarApplicationDelegate(controllerFactory: { session }, requestTermination: { terminations += 1 })
         delegate.startSession()
         session.emit(.applied)
         await drainMainQueue()
-        XCTAssertEqual(delegate.automationReply(.init(action: "quit")).result, "authorization-required")
+        XCTAssertEqual(try automationEventReply(.init(action: "quit"), to: delegate).result, "authorization-required")
         XCTAssertEqual(terminations, 0)
-        XCTAssertEqual(delegate.automationReply(.init(action: "quit", allowDisplayWrite: true)).result, "accepted")
+        // This status callback runs before the scheduled termination.
+        session.emit(.unconfirmed)
+        let request = ApplicationAutomationRequest(action: "quit", allowDisplayWrite: true)
+        let accepted = try automationEventReply(request, to: delegate)
+        XCTAssertEqual(accepted.result, "accepted")
+        XCTAssertTrue(accepted.actions.isEmpty)
+        XCTAssertEqual(try automationEventReply(request, to: delegate).result, "unavailable")
+        XCTAssertEqual(try automationEventReply(.init(action: "apply-externalOnly", allowDisplayWrite: true),
+                                                to: delegate).result, "unavailable")
+        XCTAssertTrue(session.selections.isEmpty)
+        XCTAssertEqual(terminations, 0)
+        await drainMainQueue()
         XCTAssertEqual(terminations, 1)
+    }
+
+    func testSystemQuitTakesOverScheduledAutomationQuit() async throws {
+        let fixture = Fixture()
+        let delegate = fixture.delegate
+        delegate.startSession()
+        let request = ApplicationAutomationRequest(action: "quit", allowDisplayWrite: true)
+        XCTAssertEqual(try automationEventReply(request, to: delegate).result, "accepted")
+        XCTAssertEqual(delegate.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        await drainMainQueue()
+        XCTAssertEqual(fixture.session.quitCompletions.count, 1)
+        XCTAssertEqual(fixture.terminationRequests, 0)
     }
 
     func testBatchReadinessFailureRequestsNormalTermination() {
@@ -1540,6 +1563,19 @@ final class MenuBarApplicationTests: XCTestCase {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async { continuation.resume() }
         }
+    }
+
+    private func automationEventReply(_ request: ApplicationAutomationRequest,
+                                      to delegate: MenuBarApplicationDelegate) throws -> ApplicationAutomationReply {
+        let event = NSAppleEventDescriptor.appleEvent(withEventClass: applicationAutomationEvent,
+            eventID: applicationAutomationCommand, targetDescriptor: nil,
+            returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+        let reply = event.copy() as! NSAppleEventDescriptor
+        event.setParam(NSAppleEventDescriptor(string: String(decoding: try JSONEncoder().encode(request), as: UTF8.self)),
+            forKeyword: keyDirectObject)
+        delegate.handleAutomation(event, withReplyEvent: reply)
+        let data = try XCTUnwrap(reply.paramDescriptor(forKeyword: keyDirectObject)?.stringValue?.data(using: .utf8))
+        return try JSONDecoder().decode(ApplicationAutomationReply.self, from: data)
     }
 
     @MainActor
