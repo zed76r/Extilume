@@ -384,7 +384,9 @@ final class GuardSession: @unchecked Sendable {
                 self.loseProtection()
                 self.queue.async {
                     var status: Int32 = 0
-                    _ = waitpid(self.child, &status, WNOHANG)
+                    if self.disableBatchBudget?.helperFaultDirectoryDescriptor == nil {
+                        _ = waitpid(self.child, &status, WNOHANG)
+                    }
                     if !self.stopping {
                         self.stop()
                     }
@@ -423,6 +425,16 @@ final class GuardSession: @unchecked Sendable {
                 }
                 try wakeReadiness?.verifyPrepared(durable, epoch: lifecycle.sleepEpoch)
                 return (batchWakeAt, wakeReadiness?.verifiedAt)
+            }
+            if applicationCallbacks != nil, let disableBatchBudget,
+               try disableBatchBudget.consumeInitialOwnerFault(
+                   durable, appPID: getppid(), ownerPID: getpid(), helperPID: child,
+                   verifyProtection: {
+                       guard try self.store.load() == durable else { throw RecoveryError.unfinishedTransaction }
+                       try self.checkProtection(durable)
+                   }
+               ) {
+                _exit(InternalDisableBatchBudget.initialOwnerFaultExitStatus)
             }
             try disableBatchBudget?.consume(wakeAt: budgetTimes.0, configurationReadyAt: budgetTimes.1)
             try translateProtectedInternalLayout(
@@ -480,12 +492,13 @@ final class GuardSession: @unchecked Sendable {
                                                     hardwareIdentity: durable.internalDisplay?.hardwareIdentity)
                 },
                 checkProtection: { try self.checkProtection($0) },
-                verifyLinkReconfiguration: {
-                    guard self.connectionObserver === observer,
+                beginLinkReadback: { try observer.beginInternalReconfigurationReadback() },
+                verifyLinkReconfiguration: { readback in
+                    guard let readback, self.connectionObserver === observer,
                           self.authorizationLock.withLock({ self.lifecycle.sleepEpoch == sleepEpoch }) else {
                         throw GuardError.protectionLost
                     }
-                    try observer.verifyInternalReconfiguration()
+                    return try observer.verifyInternalReconfiguration(readback: readback)
                 }
             ) } catch {
                 observer.abortInternalReconfiguration()
@@ -624,7 +637,8 @@ final class GuardSession: @unchecked Sendable {
         if first {
             applicationCallbacks?.faulted()
             if let observedAt = cause.recoveryStartedAtNanoseconds {
-                traceInternalLifecycle(.firstConnectionInvalidation, observedAt: observedAt)
+                traceInternalLifecycle(.firstConnectionInvalidation, observedAt: observedAt,
+                                       invalidationSource: cause.source)
             }
             else { print("首个连接失效计时不可用；不能据此判定恢复时限通过。") }
         }
@@ -1256,6 +1270,21 @@ final class GuardSession: @unchecked Sendable {
                 print("退出条件已变化；等待重新核验及电源就绪，保护与记录继续保留。")
                 return
             }
+            if child > 0, let budget = disableBatchBudget, budget.helperFaultDirectoryDescriptor != nil {
+                // Socket EOF may schedule restoration before the process-exit source runs.
+                var status: Int32 = 0
+                var exited: pid_t
+                repeat { exited = waitpid(child, &status, WNOHANG) } while exited == -1 && errno == EINTR
+                if exited == child, status == InternalDisableBatchBudget.helperFaultExitStatus << 8 {
+                    do {
+                        guard let record, try store.load() == record else { throw RecoveryError.unfinishedTransaction }
+                        try budget.recordHelperFaultOwnerRestoration(record, exitedHelper: exited, status: status)
+                        traceInternalLifecycle(.helperFaultExitObserved)
+                    } catch {
+                        print("未能保存辅助进程失效后的恢复凭证；保留已恢复记录供核验。")
+                    }
+                }
+            }
             applicationCallbacks?.stopped(authorizationLock.withLock { lifecycle.faulted })
             exit(EXIT_SUCCESS)
         } catch {
@@ -1305,6 +1334,8 @@ final class DisplayGuard: @unchecked Sendable {
     private let queue = DispatchQueue(label: "Extilume.display-guard")
     private var parentSource: DispatchSourceProcess?
     private var inputSource: DispatchSourceRead?
+    private var helperFaultSource: DispatchSourceFileSystemObject?
+    private var helperFaultBudget: InternalDisableBatchBudget?
     private var parentExited = false
     private var attemptCount = 0
     private var lastFailureStage: String?
@@ -1388,6 +1419,7 @@ final class DisplayGuard: @unchecked Sendable {
             self.notificationAt = try? ContinuousClock.nanoseconds()
             self.recoveryClock.start()
             self.inputSource?.cancel()
+            self.helperFaultSource?.cancel()
             self.attemptRecovery()
         }
         parentSource = source
@@ -1398,14 +1430,19 @@ final class DisplayGuard: @unchecked Sendable {
             do {
                 if try self.channel.peerClosed() {
                     self.inputSource?.cancel()
+                    self.helperFaultSource?.cancel()
                     return // EOF 不代替父进程退出；父进程仍可能持锁并正在恢复。
                 }
                 let command = try self.channel.receive(GuardCommand.self)
                 if command == .quiesce {
                     print("辅助进程收到停止接管通知；继续保护到主进程实际退出。")
                     self.inputSource?.cancel()
+                    self.helperFaultSource?.cancel()
                 }
-            } catch { self.inputSource?.cancel() }
+            } catch {
+                self.inputSource?.cancel()
+                self.helperFaultSource?.cancel()
+            }
         }
         inputSource = input
         input.resume()
@@ -1414,15 +1451,49 @@ final class DisplayGuard: @unchecked Sendable {
         }
         guard try store.load() == readinessRecord else { throw GuardError.missingRecord }
         if contract.internalDisplayIdentity != nil { try powerGate.check() }
+        if ProcessInfo.processInfo.environment["EXTILUME_STABLE_HELPER_LOSS"] == "1" {
+            try watchHelperFault()
+        }
         try channel.send(GuardReply(ready: contract, powerReady: contract.internalDisplayIdentity == nil ? nil : true))
         }
     }
 
     deinit {
+        helperFaultSource?.cancel()
         powerObserver?.stop()
         if displayCallbackRegistered {
             CGDisplayRemoveReconfigurationCallback(guardDisplayCallback, Unmanaged.passUnretained(self).toOpaque())
         }
+    }
+
+    private func watchHelperFault() throws {
+        guard contract.internalDisplayIdentity != nil,
+              let budget = try InternalDisableBatchBudget.configured(),
+              let descriptor = budget.helperFaultDirectoryDescriptor else { throw GuardError.identity }
+        let helper = try ApplicationAutomationTarget.read(pid: getpid())
+        let owner = try ApplicationAutomationTarget.read(pid: contract.parentPID)
+        let watched = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
+        guard watched >= 0 else { throw GuardError.spawn }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: watched, eventMask: .write, queue: queue)
+        source.setCancelHandler { _ = close(watched) }
+        helperFaultBudget = budget
+        // 注册时也核对一次已发布的请求，避免遗漏目录事件。
+        let handle: @Sendable () -> Void = { [weak self] in
+            guard let self, let budget = self.helperFaultBudget, !self.parentExited, getppid() == self.contract.parentPID,
+                  (try? self.channel.peerClosed()) == false, self.powerGate.isReady,
+                  let record = try? self.store.load(), self.contract.accepts(record: record),
+                  (try? budget.consumeHelperFault(record: record, helper: helper, owner: owner)) == true else { return }
+            var input = pollfd(fd: self.channel.descriptor, events: Int16(POLLIN), revents: 0)
+            guard getppid() == owner.pid,
+                  (try? ApplicationAutomationTarget.read(pid: owner.pid)) == owner,
+                  (try? self.store.load()) == record, poll(&input, 1, 0) == 0,
+                  self.powerGate.beginExitAfterRecovery() else { return }
+            _exit(InternalDisableBatchBudget.helperFaultExitStatus)
+        }
+        source.setEventHandler(handler: handle)
+        source.setRegistrationHandler(handler: handle)
+        helperFaultSource = source
+        source.resume()
     }
 
     fileprivate func displayChanged() {

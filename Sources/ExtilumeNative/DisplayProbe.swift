@@ -539,7 +539,7 @@ private func displayEventApplication() throws -> NSApplication {
 }
 
 @MainActor
-private func recordConnectionTiming() throws -> Bool {
+private func recordConnectionTiming(synchronizeRecoveryReadbacks: Bool) throws -> Bool {
     let application = NSApplication.shared
     guard application.activationPolicy() == .accessory || application.setActivationPolicy(.accessory) else { throw ProbeError.eventLoopUnavailable }
     func writeLine(_ line: String) throws {
@@ -548,13 +548,21 @@ private func recordConnectionTiming() throws -> Bool {
         }
     }
     var markers = ConnectionTimingMarkers()
-    let controller = ConnectionTimingWindowController(record: { action in
+    let controller = ConnectionTimingWindowController(synchronizeRecoveryReadbacks: synchronizeRecoveryReadbacks, record: { action in
         let timestamp = try ContinuousClock.nanoseconds()
         var next = markers
         let line = try next.record(action, at: timestamp)
         try writeLine(line)
         markers = next
     }, finish: { application.stop(nil) })
+    if synchronizeRecoveryReadbacks {
+        DispatchQueue.global().async {
+            guard readLine() == "confirm-unplug" else { return }
+            DispatchQueue.main.async { controller.recoveryReadbackCompleted(before: .confirmUnplug) }
+            guard readLine() == "arm-reconnect" else { return }
+            DispatchQueue.main.async { controller.recoveryReadbackCompleted(before: .armReconnect) }
+        }
+    }
     try writeLine(#"{"type":"manual-connection-session","event":"started","clock":"mach_continuous_time/ns"}"#)
     controller.showWindow(nil)
     application.activate(ignoringOtherApps: true)
@@ -578,7 +586,87 @@ private func recordRecoveryConfirmation(to path: String) throws -> Bool {
 }
 
 @MainActor
+private func confirmBatchRecovery() throws {
+    let application = NSApplication.shared
+    guard application.activationPolicy() == .accessory || application.setActivationPolicy(.accessory) else {
+        throw ProbeError.eventLoopUnavailable
+    }
+    func emit(_ event: String) throws {
+        let timestamp = try ContinuousClock.nanoseconds()
+        let line = "{\"event\":\"\(event)\",\"clock\":\"mach_continuous_time/ns\",\"continuousNs\":\(timestamp)}\n"
+        guard fputs(line, stdout) >= 0, fflush(stdout) == 0 else { throw ProbeError.eventLoopUnavailable }
+    }
+    let stop: @MainActor @Sendable () -> Void = {
+        application.stop(nil)
+        if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
+                                          timestamp: 0, windowNumber: 0, context: nil, subtype: 0,
+                                          data1: 0, data2: 0) {
+            application.postEvent(event, atStart: false)
+        }
+    }
+    @MainActor final class ConfirmationState {
+        var failed = false
+        var readbackReady = false
+    }
+    let state = ConfirmationState()
+    let controller = RecoveryConfirmationWindowController(waitForReadback: true, record: {
+        do { try emit("confirmed") }
+        catch { state.failed = true; stop(); throw error }
+    }, finish: { stop() })
+    controller.showWindow(nil)
+    application.activate(ignoringOtherApps: true)
+    try emit("ready")
+    DispatchQueue.global().async {
+        var bytes: [UInt8] = []
+        var byte: UInt8 = 0
+        var terminated = false
+        while bytes.count <= 32 {
+            let count = read(STDIN_FILENO, &byte, 1)
+            if count < 0 && errno == EINTR { continue }
+            guard count == 1 else { break }
+            if byte == 10 { terminated = true; break }
+            bytes.append(byte)
+        }
+        let line = terminated ? String(bytes: bytes, encoding: .utf8) : nil
+        DispatchQueue.main.async {
+            guard line == "readback-ready" else { state.failed = true; stop(); return }
+            state.readbackReady = true
+            controller.recoveryReadbackCompleted()
+        }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+        guard !state.readbackReady else { return }
+        state.failed = true
+        stop()
+    }
+    withExtendedLifetime(controller) { application.run() }
+    guard !state.failed else { throw ProbeError.eventLoopUnavailable }
+    if !controller.recorded { try emit("cancelled") }
+}
+
+@MainActor
 public func runDisplayProbe() {
+    if CommandLine.arguments.dropFirst().first == "--confirm-batch-recovery" {
+        do {
+            guard CommandLine.arguments.count == 2 else { throw ProbeError.eventLoopUnavailable }
+            try confirmBatchRecovery()
+            return
+        } catch {
+            fputs("人工恢复确认未完成。\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+    } else if CommandLine.arguments.dropFirst().first == "--closeout-stable-helper-loss" {
+        do {
+            guard CommandLine.arguments.count == 4, CommandLine.arguments[2] == "--allow-record-write" else {
+                throw LayoutCloseoutError.authorization
+            }
+            try runStableHelperLossCloseout(requestPath: CommandLine.arguments[3])
+        } catch {
+            fputs("辅助进程故障记录结清未完成（\(layoutCloseoutFailureCode(error))）。\n", stderr)
+            exit(EXIT_FAILURE)
+        }
+        return
+    }
     if ["--closeout-layout-records", "--closeout-residual-layout-record", "--closeout-stale-external-record"].contains(CommandLine.arguments.dropFirst().first ?? "") {
         do {
             guard CommandLine.arguments.count == 4, CommandLine.arguments[2] == "--allow-record-write" else {
@@ -612,6 +700,7 @@ public func runDisplayProbe() {
         两份旧布局责任仅记录结清（需另行授权）：extilume-probe --closeout-layout-records --allow-record-write <私有授权清单绝对路径>
         剩余单份布局责任仅记录结清（需新授权）：extilume-probe --closeout-residual-layout-record --allow-record-write <私有授权清单绝对路径>
         已恢复原基线的旧启动外屏记录结清（需新授权）：extilume-probe --closeout-stale-external-record --allow-record-write <私有授权清单绝对路径>
+        已独立核验的稳定 helper 故障记录结清（需新授权）：extilume-probe --closeout-stable-helper-loss --allow-record-write <同候选私有授权清单绝对路径>
         不改显示设置的保护演练：extilume-probe --guard-drill <0700 状态目录>
         内屏恢复合同无写入演练：extilume-probe --guard-drill-internal <0700 状态目录>
         内屏责任独立恢复（记录保留）：extilume-probe --recover-internal <同一状态目录>
@@ -685,12 +774,13 @@ public func runDisplayProbe() {
             exit(EXIT_FAILURE)
         }
     } else if CommandLine.arguments.dropFirst().first == "--record-connection-timing" {
-        guard CommandLine.arguments.count == 2 else {
-            fputs("人工计时窗口不接受额外参数；未读取或修改显示状态。\n", stderr)
+        let options = Array(CommandLine.arguments.dropFirst(2))
+        guard options.isEmpty || options == ["--wait-for-recovery-readback"] else {
+            fputs("人工计时窗口参数无效；未读取或修改显示状态。\n", stderr)
             exit(EXIT_FAILURE)
         }
         do {
-            guard try recordConnectionTiming() else {
+            guard try recordConnectionTiming(synchronizeRecoveryReadbacks: !options.isEmpty) else {
                 fputs("人工动作记录未完成；保留已输出的部分记录，不构成验收。\n", stderr)
                 exit(EXIT_FAILURE)
             }

@@ -75,6 +75,23 @@ private final class InternalApplicationTestRecorder: @unchecked Sendable {
 
 @MainActor
 final class InternalApplicationControllerTests: XCTestCase {
+    func testClearedHelperFaultRejectsRecordReappearingWithoutLaunchingWorker() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let controller = try InternalApplicationController(directory: directory, processFactory: { _, _ in
+            fatalError("Checking cleared recovery must not launch a worker")
+        })
+        try controller.verifyClearedHelperFault()
+        let original = Data("record reappeared".utf8)
+        let path = directory.appendingPathComponent("recovery-record.json")
+        XCTAssertTrue(FileManager.default.createFile(atPath: path.path, contents: original,
+                                                     attributes: [.posixPermissions: 0o600]))
+        XCTAssertThrowsError(try controller.verifyClearedHelperFault())
+        XCTAssertEqual(try Data(contentsOf: path), original)
+    }
+
     func testInternalPrimaryCIsPreservedWhileTargetUsesExternalPrimary() throws {
         let internalID = UUID(uuidString: "00000000-0000-4000-8000-000000000001")!
         let externalID = UUID(uuidString: "00000000-0000-4000-8000-000000000002")!

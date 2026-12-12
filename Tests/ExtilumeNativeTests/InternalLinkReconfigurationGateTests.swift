@@ -25,15 +25,47 @@ final class InternalLinkReconfigurationGateTests: XCTestCase {
         XCTAssertEqual(gate.phase, .failed)
     }
 
-    func testNativeReturnClosesWindowBeforeReadbackAndLaterMessageRevokes() throws {
+    func testNativeReturnClosesVideoWindowBeforeReadback() throws {
         let clock = Clock()
         let gate = InternalLinkReconfigurationGate(now: clock.read, onTimeout: { _ in XCTFail("unexpected timeout") })
         XCTAssertTrue(gate.prepare(candidates: candidates))
         _ = try gate.performNative { .success }
         XCTAssertEqual(gate.phase, .verifying)
+        let checkpoint = try gate.beginReadback()
         XCTAssertFalse(gate.consume(entryID: 1, messageType: 0xe0115004, argument: .one, at: 101))
         XCTAssertEqual(gate.invalidate(observedAt: 101), 101)
-        XCTAssertFalse(gate.verify(at: 102))
+        XCTAssertThrowsError(try gate.verify(at: 102, readback: checkpoint))
+    }
+
+    func testAudioContinuationThroughGateKeepsTheOriginalNegativeBoundary() throws {
+        let clock = Clock()
+        let gate = InternalLinkReconfigurationGate(now: clock.read, onTimeout: { _ in XCTFail("unexpected timeout") })
+        XCTAssertTrue(gate.prepare(candidates: candidates))
+        _ = try gate.performNative {
+            var at: UInt64 = 101
+            let events: [(UInt32, ConnectionObservedArgument)] = [
+                (0xe0115004, .one), (0xe0115005, .one), (0xe0115004, .zero), (0xe0115005, .zero),
+                (0xe0115000, .one), (0xe0115001, .one),
+            ]
+            for id: UInt64 in [1, 2, 3] {
+                for (code, argument) in events {
+                    clock.set(at)
+                    XCTAssertTrue(gate.consume(entryID: id, messageType: code, argument: argument, at: at))
+                    at += 1
+                }
+            }
+            clock.set(at)
+            return .success
+        }
+        let originalReadback = try gate.beginReadback()
+        XCTAssertTrue(gate.consume(entryID: 1, messageType: 0xe0115000, argument: .zero, at: 120))
+        XCTAssertFalse(try gate.verify(at: 120, readback: originalReadback))
+        let followup = try gate.beginReadback()
+        XCTAssertTrue(gate.consume(entryID: 1, messageType: 0xe0115001, argument: .zero, at: 121))
+        XCTAssertFalse(try gate.verify(at: 121, readback: followup))
+        let finalReadback = try gate.beginReadback()
+        XCTAssertEqual(gate.invalidate(observedAt: 122), 101)
+        XCTAssertThrowsError(try gate.verify(at: 123, readback: finalReadback))
     }
 
     func testEarlierFaultIsNotOverwrittenByPendingAndUnknownClockRemainsUnknown() {
@@ -68,6 +100,6 @@ final class InternalLinkReconfigurationGateTests: XCTestCase {
             return .success
         })
         XCTAssertEqual(gate.fail(), 101)
-        XCTAssertFalse(gate.verify(at: 10_000_000_102))
+        XCTAssertThrowsError(try gate.beginReadback())
     }
 }

@@ -28,6 +28,126 @@ final class LayoutRecordCloseoutTests: XCTestCase {
         .init(uuid: outer, registryPath: "IOService:/fixture", edidUUID: "fixture-edid", bootSession: bootID, registryEntryID: 84)
     }
 
+    func testStableHelperCloseoutBacksUpOnlyOriginalRecordAndCannotRepeat() throws {
+        try withStableHelperFixture { bundle, directory, original in
+            try self.runStableHelperCloseout(bundle)
+            XCTAssertNil(try RecoveryStore(directory: directory).load())
+            XCTAssertEqual(try bundle.read("helper-loss-closeout-record.backup.json"), original)
+            let completed = try XCTUnwrap(JSONSerialization.jsonObject(
+                with: bundle.read("helper-loss-closeout-complete.json")) as? [String: Any])
+            XCTAssertEqual(completed["recordAbsent"] as? Bool, true)
+            XCTAssertEqual(completed["recordSHA256"] as? String, layoutCloseoutSHA256(original))
+            XCTAssertThrowsError(try self.runStableHelperCloseout(bundle))
+        }
+    }
+
+    func testStableHelperCloseoutRetainsRecordWhenAuthorizationOrObservationsFail() throws {
+        for variant in 0..<5 {
+            try withStableHelperFixture(approved: variant != 0) { bundle, directory, original in
+                var snapshots = 0
+                XCTAssertThrowsError(try self.runStableHelperCloseout(bundle, readSnapshot: {
+                    snapshots += 1
+                    if variant == 1 && snapshots == 2 { return Snapshot(displays: []) }
+                    if variant == 4 && snapshots == 2 {
+                        try FileManager.default.removeItem(at: bundle.url.appendingPathComponent("helper-loss-closeout-record.backup.json"))
+                    }
+                    return self.snapshot
+                }, checkProcesses: {
+                    if variant == 2 { throw Failure.injected }
+                }, readInternal: {
+                    if variant == 3 { return self.state(id: 2) }
+                    return self.state()
+                }))
+                XCTAssertEqual(try RecoveryStore(directory: directory).loadWithOriginalBytes()?.bytes, original)
+                XCTAssertFalse(FileManager.default.fileExists(
+                    atPath: bundle.url.appendingPathComponent("helper-loss-closeout-complete.json").path))
+            }
+        }
+    }
+
+    private func runStableHelperCloseout(
+        _ bundle: LayoutCloseoutDirectory, readSnapshot: (() throws -> Snapshot)? = nil,
+        checkProcesses: () throws -> Void = {}, readInternal: (() throws -> InternalDisplayState)? = nil
+    ) throws {
+        try closeStableHelperLossRecord(bundle: bundle, executableSHA256: sha, now: { self.time },
+            boot: { self.bootID }, checkProcesses: { _, _, _, _ in try checkProcesses() },
+            readSnapshot: readSnapshot ?? { self.snapshot }, readInternal: { _, _, _, _ in
+                try readInternal?() ?? self.state()
+            })
+    }
+
+    private func withStableHelperFixture(approved: Bool = true,
+        _ body: (LayoutCloseoutDirectory, URL, Data) throws -> Void
+    ) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let candidate = UUID()
+        let budget = root.appendingPathComponent(candidate.uuidString.lowercased() + ".native")
+        let records = root.appendingPathComponent("state/internal-session")
+        for path in [root, root.appendingPathComponent("state"), records, budget] {
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700])
+        }
+        let bundle = try LayoutCloseoutDirectory(root.path)
+        let evidence = try LayoutCloseoutDirectory(budget.path)
+        let scope = "stable-helper-loss-single-batch-v1"
+        let appRelativePath = "Extilume.app/Contents/MacOS/Extilume"
+        let appPath = root.appendingPathComponent(appRelativePath)
+        try FileManager.default.createDirectory(at: appPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let appBytes = Data("fixture app".utf8)
+        try appBytes.write(to: appPath)
+        try bundle.write("manifest.json", data: JSONSerialization.data(withJSONObject: [
+            "version": 1, "scope": scope, "candidate": candidate.uuidString,
+            "budgetDirectory": root.path, "files": ["bin/extilume-probe": sha, appRelativePath: layoutCloseoutSHA256(appBytes)]
+        ]))
+        try bundle.write("result.json", data: JSONSerialization.data(withJSONObject: [
+            "scope": scope, "faultObservationVerified": true, "faultSoftwareRestorationVerified": true,
+            "faultPhysicalEndpointVerified": true, "nativeDisableObserved": 1
+        ]))
+        try bundle.write("helper-loss-final-2.json", value: snapshot)
+        let baseline = try snapshot.layout()
+        let target = try internalApplicationTargetLayout(for: baseline, externalIdentity: outer)
+        var record = try RecoveryRecord(baseline: baseline, target: target,
+            internalDisplay: .init(identity: inner, baseline: true, applied: false, hardwareIdentity: hardware, numericIDHint: 1))
+        try record.markApplying()
+        try record.confirmApplied(DisplayLayout(main: outer, origins: [outer: .init(x: 0, y: 0)]), internalEnabled: false)
+        record.beginRestoration()
+        try record.confirmRestored(actual: baseline, internalEnabled: true)
+        do {
+            let store = try RecoveryStore(directory: records)
+            try store.acquireExclusiveOwnership()
+            try store.save(record)
+        }
+        let original = try LayoutCloseoutDirectory(records.path).read("recovery-record.json")
+        let app = ApplicationAutomationTarget(pid: 51, startSeconds: 2, startMicroseconds: 1)
+        let owner = ApplicationAutomationTarget(pid: 52, startSeconds: 2, startMicroseconds: 2)
+        let helper = ApplicationAutomationTarget(pid: 53, startSeconds: 2, startMicroseconds: 3)
+        try evidence.write("policy.json", value: InternalDisableBatchBudget.Policy(
+            bootSession: bootID, started: time - 20, deadline: time + 20, exitOnly: true, stableHelperLoss: true))
+        try evidence.write(".app-process.pending", value: app)
+        try FileManager.default.linkItem(at: budget.appendingPathComponent(".app-process.pending"),
+            to: budget.appendingPathComponent("app-process.json"))
+        try evidence.write("stopped", data: Data())
+        try evidence.write("owner-process.json", value: owner)
+        try evidence.write("helper-process.json", value: helper)
+        let decision = InternalDisableBatchBudget.HelperFaultReceipt(request: .init(
+            target: helper, session: record.session, generation: record.generation, requestedAtNanoseconds: time - 10
+        ), consumedAtNanoseconds: time - 8)
+        let pending = ".helper-fault-owner-restoration.pending"
+        let proof = "helper-fault-owner-restoration.json"
+        try evidence.write("helper-fault-decision.json", value: decision)
+        try evidence.write(pending, value: InternalDisableBatchBudget.HelperFaultOwnerRestoration(
+            version: 1, owner: owner, decision: decision, record: record, verifiedAtNanoseconds: time - 5))
+        try FileManager.default.linkItem(at: budget.appendingPathComponent(pending), to: budget.appendingPathComponent(proof))
+        try bundle.write("helper-loss-closeout.authorized.json", value: StableHelperLossCloseoutAuthorization(
+            scope: "stable-helper-loss-record-closeout-v1", approved: approved, authorizedAtNanoseconds: time, candidate: candidate,
+            manifestSHA256: layoutCloseoutSHA256(bundle.read("manifest.json")),
+            resultSHA256: layoutCloseoutSHA256(bundle.read("result.json")), ownerProofSHA256: layoutCloseoutSHA256(evidence.read(proof)),
+            appRegistrationSHA256: layoutCloseoutSHA256(evidence.read("app-process.json")),
+            recordSHA256: layoutCloseoutSHA256(original), expectedCSHA256: layoutCloseoutSHA256(bundle.read("helper-loss-final-2.json"))))
+        try body(bundle, records, original)
+    }
+
     func testExternalCloseoutBacksUpAndClearsOnlyAfterIndependentVerification() throws {
         try withExternalFixture { request, original, evidence in
             let directory = URL(fileURLWithPath: request.records[0].directory)

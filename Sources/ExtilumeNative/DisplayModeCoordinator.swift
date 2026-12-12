@@ -233,7 +233,32 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
         recovery.recoverAfterConfirmingConnection(confirmation)
     }
 
+    func verifyClearedHelperFault() throws {
+        guard status == .recoveryIncomplete, activeMode == .externalOnly, selectedMode == .externalOnly,
+              !transitionPending, !quitPending, !actionPending, !conflictingResponsibilities,
+              let internalController = controller as? InternalApplicationController else { throw RecoveryError.invalidTransition }
+        try internalController.verifyClearedHelperFault()
+    }
+
     func quitApplication(completion: @escaping @Sendable (Bool) -> Void) {
+        quitApplication(physicalUnplug: nil, completion: completion)
+    }
+
+    var isReadyForPhysicalUnplugQuit: Bool {
+        [.recoveryIncomplete, .applicationFailedRestored, .quitFailed, .quitWaitingForDisplays].contains(status)
+            && activeMode == .externalOnly && selectedMode == .externalOnly && !actionPending
+            && !transitionPending && !quitPending && !handoffCleanupPending && !conflictingResponsibilities
+            && (controller as? InternalApplicationController)?.isReadyForPhysicalUnplugQuit == true
+    }
+
+    func quitAfterPhysicalUnplug(_ request: InternalDisableBatchBudget.PhysicalUnplugQuit,
+                                 completion: @escaping @Sendable (Bool) -> Void) {
+        guard isReadyForPhysicalUnplugQuit else { completion(false); return }
+        quitApplication(physicalUnplug: request, completion: completion)
+    }
+
+    private func quitApplication(physicalUnplug: InternalDisableBatchBudget.PhysicalUnplugQuit?,
+                                 completion: @escaping @Sendable (Bool) -> Void) {
         guard !transitionPending, !quitPending, !conflictingResponsibilities else { completion(false); return }
         inputSettings.cancelInputDetection()
         pendingExplicitInputSession = nil
@@ -247,13 +272,19 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
         handoffRecoveryPending = false
         ownerRetiring = true
         let oldGeneration = generation
-        controller.quitApplication { [weak self] restored in
+        let finished: @Sendable (Bool) -> Void = { [weak self] restored in
             Self.onMainRunLoop { [weak self] in
                 guard let self, self.generation == oldGeneration else { completion(false); return }
                 self.quitPending = false
                 if !restored { self.publish(.quitFailed) }
                 completion(restored)
             }
+        }
+        if let physicalUnplug {
+            guard let internalController = controller as? InternalApplicationController else { finished(false); return }
+            internalController.quitAfterPhysicalUnplug(physicalUnplug, completion: finished)
+        } else {
+            controller.quitApplication(completion: finished)
         }
     }
 

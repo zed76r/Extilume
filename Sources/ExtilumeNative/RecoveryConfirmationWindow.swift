@@ -11,12 +11,26 @@ final class RecoveryConfirmationWindowController: NSWindowController, NSWindowDe
     private let finish: () -> Void
     private var attempted = false
     private var finished = false
+    private var readbackReady: Bool
 
-    init(record: @escaping () throws -> Void, finish: @escaping () -> Void) {
+    init(waitForReadback: Bool = false, record: @escaping () throws -> Void, finish: @escaping () -> Void) {
+        self.readbackReady = !waitForReadback
         self.record = record
         self.finish = finish
         super.init(window: nil)
         buildView()
+        if waitForReadback {
+            confirmButton.title = "双屏均实际可用且无救援"
+            confirmButton.isEnabled = false
+            statusLabel.stringValue = "请保持双屏，等待独立读回完成"
+        }
+    }
+
+    func recoveryReadbackCompleted() {
+        guard !finished, !attempted else { return }
+        readbackReady = true
+        confirmButton.isEnabled = true
+        statusLabel.stringValue = "等待人工确认 · 尚未记录"
     }
 
     required init?(coder: NSCoder) { nil }
@@ -75,7 +89,7 @@ final class RecoveryConfirmationWindowController: NSWindowController, NSWindowDe
     }
 
     @objc private func confirmRecovery() {
-        guard !attempted, !finished else { return }
+        guard readbackReady, !attempted, !finished else { return }
         attempted = true
         confirmButton.isEnabled = false
         verificationView.window?.makeFirstResponder(nil)

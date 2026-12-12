@@ -127,7 +127,7 @@ final class ConnectionObserver: @unchecked Sendable {
             }
             try validateBeforeCommit()
             let completion = try reconfiguration.performNative(call)
-            // 只在已关闭原生窗口后输出，实际边界使用调用内时间戳。
+            // 原生区间结束后输出，效果核验期间仅允许继续已绑定的音频重连。
             traceInternalLifecycle(.linkReconfigurationStarted, role: diagnosticRole, observedAt: completion.startedAt)
             traceInternalLifecycle(.linkReconfigurationCollected, role: diagnosticRole, observedAt: completion.returnedAt)
             guard queue.sync(execute: {
@@ -142,20 +142,19 @@ final class ConnectionObserver: @unchecked Sendable {
         }
     }
 
-    // 调用方须先完成独立效果读回及责任／保护／电源复核。
-    func verifyInternalReconfiguration() throws {
-        let verified = queue.sync {
-            guard !resourcesReleased,
-                  candidates.reconfigurationCandidates(registered: Set(candidateServices.keys),
-                                                      internalDisplayID: expectedDisabledInternal) != nil,
-                  let now = try? ContinuousClock.nanoseconds() else { return false }
-            return reconfiguration.verify(at: now)
+    func beginInternalReconfigurationReadback() throws -> InternalLinkReconfigurationGate.Readback {
+        try reconfiguration.beginReadback()
+    }
+
+    func verifyInternalReconfiguration(readback: InternalLinkReconfigurationGate.Readback) throws -> Bool {
+        let verified = try queue.sync {
+            guard !resourcesReleased, candidates.reconfigurationCandidates(
+                registered: Set(candidateServices.keys), internalDisplayID: expectedDisabledInternal
+            ) != nil else { throw ConnectionObserverError.invalidReconfiguration }
+            return try reconfiguration.verify(at: ContinuousClock.nanoseconds(), readback: readback)
         }
-        guard verified else {
-            abortInternalReconfiguration()
-            throw ConnectionObserverError.invalidReconfiguration
-        }
-        traceInternalLifecycle(.linkReconfigurationVerified, role: diagnosticRole)
+        if verified { traceInternalLifecycle(.linkReconfigurationVerified, role: diagnosticRole) }
+        return verified
     }
 
     func abortInternalReconfiguration() {

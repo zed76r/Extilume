@@ -8,12 +8,15 @@ final class ConnectionTimingWindowController: NSWindowController, NSWindowDelega
     let endButton = NSButton(title: "结束记录", target: nil, action: nil)
     private let record: (ConnectionTimingAction) throws -> Void
     private let finish: () -> Void
+    private let synchronizeRecoveryReadbacks: Bool
     private let actions: [ConnectionTimingAction] = [.armUnplug, .confirmUnplug, .armReconnect, .confirmReconnect]
     private var nextStep = 0
     private var stopped = false
     private var finished = false
 
-    init(record: @escaping (ConnectionTimingAction) throws -> Void, finish: @escaping () -> Void) {
+    init(synchronizeRecoveryReadbacks: Bool = false, record: @escaping (ConnectionTimingAction) throws -> Void,
+         finish: @escaping () -> Void) {
+        self.synchronizeRecoveryReadbacks = synchronizeRecoveryReadbacks
         self.record = record
         self.finish = finish
         super.init(window: nil)
@@ -58,7 +61,9 @@ final class ConnectionTimingWindowController: NSWindowController, NSWindowDelega
         }
         _ = label("HDMI 拔插人工标记", font: .systemFont(ofSize: 21, weight: .semibold))
         _ = label("按顺序记录准备与人工确认时刻。请先阅读每一步，再执行对应的物理操作。窗口不会自动开始流程。")
-        _ = label("开始前：将此窗口移到内屏桌面，并确认本轮只读观察器均已就绪，再点击第一步。")
+        _ = label(synchronizeRecoveryReadbacks
+            ? "开始前，请确认外屏可操作。拔出 HDMI 后，等内屏可操作、确认按钮启用时再点击。"
+            : "开始前：将此窗口移到内屏桌面，并确认本轮只读观察器均已就绪，再点击第一步。")
         let disclosure = label("仅记录人工标记，不证明物理设备身份或恢复成功，也不授权停用内屏；此窗口不写入显示设置。")
         disclosure.textColor = .secondaryLabelColor
 
@@ -117,11 +122,26 @@ final class ConnectionTimingWindowController: NSWindowController, NSWindowDelega
                 "四个标记已记录 · 可结束记录；物理恢复仍需独立验收"
             ]
             statusLabel.stringValue = messages[nextStep - 1]
-            if nextStep < actionButtons.count { actionButtons[nextStep].isEnabled = true }
+            if synchronizeRecoveryReadbacks && nextStep == 2 {
+                statusLabel.stringValue = "已记录内屏可用 · 保持 HDMI 断开，等待读回"
+            }
+            if nextStep < actionButtons.count && !(synchronizeRecoveryReadbacks && (nextStep == 1 || nextStep == 2)) {
+                actionButtons[nextStep].isEnabled = true
+            }
         } catch {
             stopped = true
             statusLabel.stringValue = "记录失败，已停止后续标记。请结束记录并检查本次结果。"
         }
+        NSAccessibility.post(element: statusLabel, notification: .valueChanged)
+    }
+
+    func recoveryReadbackCompleted(before action: ConnectionTimingAction) {
+        guard synchronizeRecoveryReadbacks, !stopped, !finished, nextStep < actions.count,
+              actions[nextStep] == action, action == .confirmUnplug || action == .armReconnect else { return }
+        actionButtons[nextStep].isEnabled = true
+        statusLabel.stringValue = action == .confirmUnplug
+            ? "已读回内屏 · 确认内屏桌面可操作后点击"
+            : "两次读回已完成 · 记录准备重连后即可插回 HDMI"
         NSAccessibility.post(element: statusLabel, notification: .valueChanged)
     }
 

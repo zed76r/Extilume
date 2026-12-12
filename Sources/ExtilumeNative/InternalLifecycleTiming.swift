@@ -5,6 +5,7 @@ import Foundation
 enum InternalLifecycleStage: String, Encodable {
     case sleepRequested, sleepWaitFinished, powerAcknowledged, systemHasPoweredOn
     case firstConnectionInvalidation, restorationStarted, internalReadStarted, internalReadFinished
+    case helperFaultExitObserved, initialOwnerFaultExitObserved, initialOwnerCompleteFaultExitObserved, wakeRestorationOwnerFaultExitObserved
     case enableStarted, enableFinished, layoutReadStarted, layoutReadFinished
     case originsStarted, originsFinished, restorationVerified, layoutRestoreRejected, recoveryTopologyObserved
     case observerDrainStarted, observerDrainFinished, pauseVerificationStarted, pauseVerificationFinished
@@ -87,6 +88,7 @@ private struct InternalLifecycleMarker: Encodable {
     let candidateFailure: InternalDisplayCandidateFailure?
     let isNumericHint: Bool?
     let operation: InternalDisplayOperation?
+    let invalidationSource: ConnectionInvalidationSource?
     let recoveryLayout: InternalRecoveryLayoutContext?
     let recoveryTopology: InternalRecoveryTopologyContext?
 }
@@ -97,7 +99,7 @@ func internalLifecycleMarker(
     cgError: CGError? = nil, error: Error? = nil,
     identityFailure: InternalDisplayIdentityFailure? = nil,
     candidateFailure: InternalDisplayCandidateFailure? = nil, isNumericHint: Bool? = nil,
-    operation: InternalDisplayOperation? = nil,
+    operation: InternalDisplayOperation? = nil, invalidationSource: ConnectionInvalidationSource? = nil,
     recoveryLayout: InternalRecoveryLayoutContext? = nil,
     recoveryTopology: InternalRecoveryTopologyContext? = nil
 ) throws -> String {
@@ -106,7 +108,8 @@ func internalLifecycleMarker(
         succeeded: succeeded ?? cgError.map { $0 == .success },
         cgErrorCode: cgError?.rawValue, failureCode: error.map(snapshotWitnessFailureCode),
         identityFailure: identityFailure, candidateFailure: candidateFailure, isNumericHint: isNumericHint,
-        operation: operation, recoveryLayout: recoveryLayout, recoveryTopology: recoveryTopology
+        operation: operation, invalidationSource: invalidationSource,
+        recoveryLayout: recoveryLayout, recoveryTopology: recoveryTopology
     )), as: UTF8.self)
 }
 
@@ -116,7 +119,7 @@ func traceInternalLifecycle(
     cgError: CGError? = nil, error: Error? = nil,
     identityFailure: InternalDisplayIdentityFailure? = nil,
     candidateFailure: InternalDisplayCandidateFailure? = nil, isNumericHint: Bool? = nil,
-    operation: InternalDisplayOperation? = nil,
+    operation: InternalDisplayOperation? = nil, invalidationSource: ConnectionInvalidationSource? = nil,
     recoveryLayout: InternalRecoveryLayoutContext? = nil,
     recoveryTopology: InternalRecoveryTopologyContext? = nil
 ) {
@@ -126,7 +129,8 @@ func traceInternalLifecycle(
                                          mainThread: Thread.isMainThread, succeeded: succeeded,
                                          cgError: cgError, error: error, identityFailure: identityFailure,
                                          candidateFailure: candidateFailure, isNumericHint: isNumericHint,
-                                         operation: operation, recoveryLayout: recoveryLayout, recoveryTopology: recoveryTopology))
+                                         operation: operation, invalidationSource: invalidationSource,
+                                         recoveryLayout: recoveryLayout, recoveryTopology: recoveryTopology))
     } catch {
         print("内屏生命周期计时不可用；不能据此判定恢复时限通过。")
     }

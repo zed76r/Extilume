@@ -50,7 +50,8 @@ func performProtectedInternalDisable(
     activeSnapshotReader: () throws -> Snapshot,
     internalReader: (UUID) throws -> InternalDisplayState,
     checkProtection: (RecoveryRecord) throws -> Void,
-    verifyLinkReconfiguration: () throws -> Void = {}
+    beginLinkReadback: () throws -> InternalLinkReconfigurationGate.Readback? = { nil },
+    verifyLinkReconfiguration: (InternalLinkReconfigurationGate.Readback?) throws -> Bool = { _ in true }
 ) throws -> (layout: DisplayLayout, internalEnabled: Bool?) {
     try record.validate()
     guard record.phase == .applying, !record.sourceUnresolved,
@@ -62,23 +63,28 @@ func performProtectedInternalDisable(
     guard try loadRecord() == record else { throw RecoveryError.unfinishedTransaction }
     try disable(record)
     print("内屏停用阶段：事务返回成功。")
-    let actual = try activeSnapshotReader()
-    let internalState = try internalReader(responsibility.identity)
-    guard internalState.matches(identity: responsibility.identity, hardwareIdentity: responsibility.hardwareIdentity), !internalState.isActive,
-          actual.displays.count == 1,
-          let external = actual.displays.first,
-          external.id != 0, external.identity == .physical, external.isActive, external.isOnline,
-          external.isMain, !external.isMirrored,
-          external.identityUUID == record.applied.main else {
-        throw DisplayEnableTransactionError.unsafeTopology
+    while true {
+        let checkpoint = try beginLinkReadback()
+        let actual = try activeSnapshotReader()
+        let internalState = try internalReader(responsibility.identity)
+        guard internalState.matches(identity: responsibility.identity, hardwareIdentity: responsibility.hardwareIdentity), !internalState.isActive,
+              actual.displays.count == 1,
+              let external = actual.displays.first,
+              external.id != 0, external.identity == .physical, external.isActive, external.isOnline,
+              external.isMain, !external.isMirrored,
+              external.identityUUID == record.applied.main else {
+            throw DisplayEnableTransactionError.unsafeTopology
+        }
+        let layout = try actual.layout()
+        print("内屏停用阶段：独立效果读回完成，待保护复核。")
+        guard try loadRecord() == record else { throw RecoveryError.unfinishedTransaction }
+        try checkProtection(record)
+        // 读回期间若有合格音频续接，只重做只读核验。
+        if try verifyLinkReconfiguration(checkpoint) {
+            try checkProtection(record)
+            return (layout, false)
+        }
     }
-    let layout = try actual.layout()
-    print("内屏停用阶段：独立效果读回完成，待保护复核。")
-    guard try loadRecord() == record else { throw RecoveryError.unfinishedTransaction }
-    try checkProtection(record)
-    try verifyLinkReconfiguration()
-    try checkProtection(record)
-    return (layout, false)
 }
 
 func confirmProtectedInternalConfiguration(record: RecoveryRecord, snapshot: Snapshot) throws -> RecoveryRecord {

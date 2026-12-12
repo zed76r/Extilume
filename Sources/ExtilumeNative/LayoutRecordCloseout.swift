@@ -184,6 +184,10 @@ func layoutCloseoutSHA256(_ data: Data) -> String {
 
 // Limited known-image sampling; renamed controllers and short-lived processes remain an explicit blind spot.
 func checkLayoutCloseoutProcesses() throws {
+    try checkLayoutCloseoutProcesses(allowController: { _, _ in false })
+}
+
+func checkLayoutCloseoutProcesses(allowController: (pid_t, String) -> Bool) throws {
     let currentPID = getpid()
     try checkLayoutCloseoutProcesses(currentPID: currentPID,
         list: { buffer, capacity in proc_listpids(UInt32(PROC_UID_ONLY), getuid(), buffer, capacity) },
@@ -195,6 +199,7 @@ func checkLayoutCloseoutProcesses() throws {
         },
         isGone: layoutCloseoutProcessHasExited,
         isOwnWitness: { pid, image in
+            if allowController(pid, image) { return true }
             var info = proc_bsdinfo()
             return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) == MemoryLayout<proc_bsdinfo>.size
                 && info.pbi_ppid == UInt32(currentPID)

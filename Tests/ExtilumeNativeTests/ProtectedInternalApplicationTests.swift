@@ -906,15 +906,21 @@ final class ProtectedInternalApplicationTests: XCTestCase {
         let target = try targetLayout()
         let record = try makeApplyingRecord()
         var events: [String] = []
+        var attempts = 0
         _ = try performProtectedInternalDisable(
             record: record, loadRecord: { events.append("record"); return record },
             disable: { _ in events.append("disable") },
             activeSnapshotReader: { events.append("active"); return self.singleExternalSnapshot(target) },
             internalReader: { _ in events.append("internal"); return self.internalState(isActive: false) },
             checkProtection: { _ in events.append("protection") },
-            verifyLinkReconfiguration: { events.append("link") }
+            verifyLinkReconfiguration: { _ in
+                events.append("link")
+                attempts += 1
+                return attempts == 2
+            }
         )
-        XCTAssertEqual(events, ["protection", "record", "disable", "active", "internal", "record", "protection", "link", "protection"])
+        let readback = ["active", "internal", "record", "protection", "link"]
+        XCTAssertEqual(events, ["protection", "record", "disable"] + readback + readback + ["protection"])
     }
 
     func testFailedReadbackNeverVerifiesAndFailureAfterVerificationCannotReturnOwned() throws {
@@ -929,7 +935,10 @@ final class ProtectedInternalApplicationTests: XCTestCase {
                 },
                 internalReader: { _ in self.internalState(isActive: false) },
                 checkProtection: { _ in if verified { throw FixtureError.protectionRevoked } },
-                verifyLinkReconfiguration: { verified = true }
+                verifyLinkReconfiguration: { _ in
+                    verified = true
+                    return true
+                }
             ))
             XCTAssertEqual(verified, !readbackFails)
         }

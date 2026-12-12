@@ -52,6 +52,18 @@ public func runMenuBarApplication() throws {
     let application = NSApplication.shared
     let delegate = MenuBarApplicationDelegate(controllerFactory: { controller },
         batchReady: batch.map { budget in { try budget.registerProcess(role: "app", pid: getpid()) } },
+        verifyStoppedHelperFault: batch.map { budget in
+            { try budget.verifyStoppedHelperFault(bundle: launchOptions.stateDirectory.deletingLastPathComponent()) }
+        },
+        consumePhysicalUnplugQuit: batch.flatMap { budget in
+            switch budget.verifiedQuitAction {
+            case quitRestoredUnplugAction: return { try budget.consumePhysicalUnplugQuit() }
+            case quitRestoredInitialOwnerAction: return { try budget.consumeInitialOwnerFaultQuit() }
+            case quitRestoredWakeOwnerAction: return { try budget.consumeWakeRestorationOwnerFaultQuit() }
+            default: return nil
+            }
+        },
+        verifiedQuitAction: batch?.verifiedQuitAction ?? quitRestoredUnplugAction,
         developmentBuild: true)
     application.delegate = delegate
     application.setActivationPolicy(.accessory)
@@ -64,6 +76,9 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private let controllerFactory: () throws -> any PrimaryApplicationControlling
     private let requestTermination: () -> Void
     private let batchReady: (() throws -> Void)?
+    private let verifyStoppedHelperFault: (() throws -> Void)?
+    private let consumePhysicalUnplugQuit: (() throws -> InternalDisableBatchBudget.PhysicalUnplugQuit)?
+    private let verifiedQuitAction: String
     private let replyTermination: (Bool) -> Void
     private let openSettings: (URL) -> Void
     private let lidIsOpen: () -> Bool
@@ -91,12 +106,16 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private var connectionRecoveryConfirmation: ExternalConnectionRecoveryConfirmation?
     private var controllerGeneration = UUID()
     private var automationQuitScheduled = false
+    private var automationQuitAction: String?
     private var terminationPending = false
     private var quitAfterRecovery = false
 
     init(
         controllerFactory: @escaping () throws -> any PrimaryApplicationControlling,
         batchReady: (() throws -> Void)? = nil,
+        verifyStoppedHelperFault: (() throws -> Void)? = nil,
+        consumePhysicalUnplugQuit: (() throws -> InternalDisableBatchBudget.PhysicalUnplugQuit)? = nil,
+        verifiedQuitAction: String = quitRestoredUnplugAction,
         lidIsOpen: @escaping () -> Bool = { clamshellState() == "开盖" },
         developmentBuild: Bool = false,
         requestTermination: @escaping () -> Void = { NSApplication.shared.terminate(nil) },
@@ -116,6 +135,9 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     ) {
         self.controllerFactory = controllerFactory
         self.batchReady = batchReady
+        self.verifyStoppedHelperFault = verifyStoppedHelperFault
+        self.consumePhysicalUnplugQuit = consumePhysicalUnplugQuit
+        self.verifiedQuitAction = verifiedQuitAction
         self.requestTermination = requestTermination
         self.replyTermination = replyTermination
         self.openSettings = openSettings
@@ -671,15 +693,27 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             return .terminateCancel
         }
         guard !recoveryInProgress, !confirmationInProgress else { return .terminateCancel }
+        if automationQuitAction == quitClearedHelperFaultAction {
+            // This session's recovery receipt was already issued after independent verification.
+            return canQuitClearedHelperFault ? .terminateNow : .terminateCancel
+        }
         guard let controller else {
             status = .quitFailed
             render()
             return .terminateCancel
         }
+        let unplugQuit: InternalDisableBatchBudget.PhysicalUnplugQuit?
+        if automationQuitAction == verifiedQuitAction {
+            guard canQuitAfterPhysicalUnplug, let consumePhysicalUnplugQuit,
+                  let request = try? consumePhysicalUnplugQuit() else { return .terminateCancel }
+            unplugQuit = request
+        } else {
+            unplugQuit = nil
+        }
         terminationPending = true
         status = .restoringAndQuitting
         render()
-        controller.quitApplication { [weak self] restored in
+        let finished: @Sendable (Bool) -> Void = { [weak self] restored in
             // terminateLater 的嵌套事件循环不能再次排空当前主队列。
             RunLoop.main.perform(inModes: [.common, .modalPanel]) { [weak self] in
                 MainActor.assumeIsolated {
@@ -696,12 +730,34 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
                 }
             }
         }
+        if let unplugQuit {
+            guard let coordinator = controller as? DisplayModeCoordinator else { finished(false); return .terminateLater }
+            coordinator.quitAfterPhysicalUnplug(unplugQuit, completion: finished)
+        } else {
+            controller.quitApplication(completion: finished)
+        }
         return .terminateLater
     }
 }
 
 
 extension MenuBarApplicationDelegate {
+    private var canQuitAfterPhysicalUnplug: Bool {
+        consumePhysicalUnplugQuit != nil && statusMode == .externalOnly && !automationQuitScheduled && !terminationPending
+            && !recoveryInProgress && !confirmationInProgress && connectionRecoveryRequest == nil
+            && (controller as? DisplayModeCoordinator)?.isReadyForPhysicalUnplugQuit == true
+    }
+
+    private var canQuitClearedHelperFault: Bool {
+        guard status == .recoveryIncomplete, let verifyStoppedHelperFault,
+              let coordinator = controller as? DisplayModeCoordinator else { return false }
+        do {
+            try verifyStoppedHelperFault()
+            try coordinator.verifyClearedHelperFault()
+            return true
+        } catch { return false }
+    }
+
     private var automationItems: [(String, NSMenuItem)] {
         var items = [(String, NSMenuItem)]()
         for item in modeItems {
@@ -723,12 +779,31 @@ extension MenuBarApplicationDelegate {
         func reply(_ result: String) -> ApplicationAutomationReply {
             ApplicationAutomationReply(result: result, status: stateItem.title, actions: automationItems.map(\.0),
                 sessionState: status, selectedMode: modeSelector?.selectedMode, stateMode: statusMode,
-                requiresExplicitActivation: modeSelector?.requiresExplicitActivation)
+                requiresExplicitActivation: modeSelector?.requiresExplicitActivation,
+                physicalUnplugQuitReady: consumePhysicalUnplugQuit != nil && verifiedQuitAction == quitRestoredUnplugAction
+                    ? canQuitAfterPhysicalUnplug : nil,
+                initialOwnerFaultQuitReady: consumePhysicalUnplugQuit != nil && verifiedQuitAction == quitRestoredInitialOwnerAction
+                    ? canQuitAfterPhysicalUnplug : nil,
+                wakeRestorationOwnerFaultQuitReady: consumePhysicalUnplugQuit != nil && verifiedQuitAction == quitRestoredWakeOwnerAction
+                    ? canQuitAfterPhysicalUnplug : nil)
         }
         if let target = request.target, (try? ApplicationAutomationTarget.read(pid: getpid())) != target {
             return reply("target-mismatch")
         }
         var result = "status"
+        if request.action == quitClearedHelperFaultAction {
+            guard request.target != nil, available.map(\.0) == ["retry-recovery"],
+                  canQuitClearedHelperFault else { return reply("unavailable") }
+            automationQuitScheduled = true
+            render()
+            return reply("accepted")
+        }
+        if request.action == verifiedQuitAction {
+            guard request.target != nil, canQuitAfterPhysicalUnplug else { return reply("unavailable") }
+            automationQuitScheduled = true
+            render()
+            return reply("accepted")
+        }
         if request.action != "status" {
             guard request.allowDisplayWrite else {
                 return reply("authorization-required")
@@ -767,11 +842,13 @@ extension MenuBarApplicationDelegate {
         if let encoded = try? JSONEncoder().encode(result) {
             reply.setParam(NSAppleEventDescriptor(string: String(decoding: encoded, as: UTF8.self)), forKeyword: keyDirectObject)
         }
-        if request.action == "quit", result.result == "accepted" {
+        if ["quit", quitClearedHelperFaultAction, verifiedQuitAction].contains(request.action), result.result == "accepted" {
             // Return the Apple Event reply before AppKit enters its modal termination loop.
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.automationQuitScheduled else { return }
                 self.automationQuitScheduled = false
+                self.automationQuitAction = request.action
+                defer { self.automationQuitAction = nil }
                 self.render()
                 self.requestTermination()
             }

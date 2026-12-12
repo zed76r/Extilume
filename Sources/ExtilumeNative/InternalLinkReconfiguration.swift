@@ -21,6 +21,8 @@ struct InternalLinkReconfiguration {
         (phase == .collecting || phase == .verifying) && firstPendingAt != nil
     }
 
+    var audioEventCount: Int { audioProgress.values.reduce(0, +) }
+
     @discardableResult
     mutating func prepare(candidates: [UInt64: ExternalConnectionService]) -> Bool {
         guard phase == .idle,
@@ -53,7 +55,7 @@ struct InternalLinkReconfiguration {
 
     @discardableResult
     mutating func consume(entryID: UInt64, messageType: UInt32, argument: ConnectionObservedArgument, at: UInt64) -> Bool {
-        guard phase == .collecting, let beganAt, let lastEventAt,
+        guard phase == .collecting || phase == .verifying, let beganAt, let lastEventAt,
               at >= beganAt, at >= lastEventAt else {
             _ = fail()
             return false
@@ -73,6 +75,11 @@ struct InternalLinkReconfiguration {
         case .one: isVideo = true
         case .zero: isVideo = false
         case .two, .other:
+            _ = fail()
+            return false
+        }
+        // 返回后只允许已在调用内完成音频停止的候选按原序完成重连。
+        guard phase == .collecting || (!isVideo && messageIndex >= 2) else {
             _ = fail()
             return false
         }

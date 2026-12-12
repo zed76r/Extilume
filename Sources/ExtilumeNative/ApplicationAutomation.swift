@@ -16,11 +16,18 @@ struct ApplicationAutomationReply: Codable, Sendable {
     var selectedMode: DisplayApplicationMode? = nil
     var stateMode: DisplayApplicationMode? = nil
     var requiresExplicitActivation: Bool? = nil
+    var physicalUnplugQuitReady: Bool? = nil
+    var initialOwnerFaultQuitReady: Bool? = nil
+    var wakeRestorationOwnerFaultQuitReady: Bool? = nil
 }
 
 // Apple Events retain macOS Automation consent; the receiver never launches another controller.
 let applicationAutomationEvent: AEEventClass = 0x45584C4D // EXLM
 let applicationAutomationCommand: AEEventID = 0x6374726C // ctrl
+let quitClearedHelperFaultAction = "quit-cleared-helper-fault"
+let quitRestoredUnplugAction = "quit-restored-unplug"
+let quitRestoredInitialOwnerAction = "quit-restored-initial-owner"
+let quitRestoredWakeOwnerAction = "quit-restored-wake-owner"
 
 struct ApplicationAutomationTarget: Codable, Equatable, Sendable {
     let pid: Int32
@@ -78,7 +85,9 @@ struct ApplicationAutomationOptions {
         if args.first == "--bundle-id", args.count == 2 {
             bundleID = args[1]; args.removeAll()
         }
-        guard args.isEmpty, !bundleID.isEmpty, !bundleID.hasPrefix("--"), action == "status" || allowWrite else {
+        let scopedQuit = [quitClearedHelperFaultAction, quitRestoredUnplugAction, quitRestoredInitialOwnerAction, quitRestoredWakeOwnerAction].contains(action)
+        guard args.isEmpty, !bundleID.isEmpty, !bundleID.hasPrefix("--"),
+              !scopedQuit || target != nil, action == "status" || allowWrite || scopedQuit else {
             throw ApplicationLaunchError.invalidArguments
         }
         self.bundleID = bundleID

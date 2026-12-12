@@ -1,3 +1,4 @@
+import copy
 import importlib.util
 import io
 import json
@@ -15,6 +16,288 @@ import uuid
 spec = importlib.util.spec_from_file_location('gate', Path(__file__).with_name('recovery-batch-gate.py'))
 G = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(G)
+
+
+class StableHelperLossTests(unittest.TestCase):
+    def setUp(self):
+        self.expected = G.D.load_tool('test_diagnose_recovery_baseline').snapshot()
+        self.inner, self.external = self.expected['displays']
+        self.hardware = dict(bootSession=str(uuid.uuid4()), registryEntryID=1)
+        self.record = dict(session=str(uuid.uuid4()), generation=1, phase='owned',
+                           sourceUnresolved=False, layoutPending=True,
+                           baseline=dict(main=self.inner['identityUUID'], origins=[
+                               self.inner['identityUUID'], dict(x=0, y=0),
+                               self.external['identityUUID'], dict(x=1728, y=0)]),
+                           applied=dict(main=self.external['identityUUID'], origins=[
+                               self.external['identityUUID'], dict(x=0, y=0)]),
+                           internalDisplay=dict(identity=self.inner['identityUUID'], baseline=True,
+                                                applied=False, pending=True, hardwareIdentity=self.hardware))
+        self.restored = copy.deepcopy(self.record)
+        self.restored.update(phase='restored', layoutPending=False)
+        self.restored['internalDisplay']['pending'] = False
+        self.snapshot = dict(displays=[dict(self.external, originX=0, isMain=True)])
+        self.state = dict(id=self.inner['id'], identityUUID=self.inner['identityUUID'],
+                          reportedIdentityUUID=self.inner['identityUUID'], isBuiltIn=True,
+                          isOnline=True, isActive=False, hardwareIdentity=self.hardware)
+        self.reply = dict(state={'_0': self.state})
+
+    def test_record_accepts_bound_owner_and_restored_without_guard_proof(self):
+        self.assertTrue(G.stable_helper_loss_record(self.expected, self.hardware, self.record))
+        self.assertTrue(G.stable_helper_loss_record(self.expected, self.hardware, self.restored,
+                                                    owned_record=self.record))
+
+    def test_record_rejects_wrong_responsibility_or_minted_guard_proof(self):
+        for mutate in ('session', 'generation', 'hardware', 'pending', 'guard', 'invalid-guard'):
+            record = copy.deepcopy(self.restored)
+            if mutate == 'session': record['session'] = str(uuid.uuid4())
+            if mutate == 'generation': record['generation'] += 1
+            if mutate == 'hardware': record['internalDisplay']['hardwareIdentity']['registryEntryID'] += 1
+            if mutate == 'pending': record['internalDisplay']['pending'] = True
+            if mutate == 'guard': record['independentGuardVerified'] = True
+            if mutate == 'invalid-guard': record['independentGuardVerified'] = False
+            with self.subTest(mutate=mutate), self.assertRaises(RuntimeError):
+                G.stable_helper_loss_record(self.expected, self.hardware, record, owned_record=self.record)
+        owner = copy.deepcopy(self.record)
+        owner['internalDisplay']['pending'] = False
+        with self.assertRaises(RuntimeError):
+            G.stable_helper_loss_record(self.expected, self.hardware, owner)
+        for owner in (dict(self.record, applied=None), dict(self.record, layoutPending=False)):
+            with self.assertRaises(RuntimeError):
+                G.stable_helper_loss_record(self.expected, self.hardware, owner)
+
+    def test_displays_accept_bound_disabled_internal_and_external_main(self):
+        self.assertTrue(G.stable_helper_loss_displays(self.expected, self.hardware, self.snapshot, self.reply))
+        visible = dict(self.inner, isActive=False)
+        self.assertTrue(G.stable_helper_loss_displays(self.expected, self.hardware,
+                                                     dict(displays=[visible, *self.snapshot['displays']]), self.reply))
+
+    def test_displays_reject_mismatch_and_enabled_internal(self):
+        for mutate in ('external', 'mode', 'origin', 'active', 'hardware', 'identity'):
+            snapshot, reply = copy.deepcopy(self.snapshot), copy.deepcopy(self.reply)
+            external, state = snapshot['displays'][0], reply['state']['_0']
+            if mutate == 'external': external['identityUUID'] = str(uuid.uuid4())
+            if mutate == 'mode': external['mode']['width'] += 1
+            if mutate == 'origin': external['originX'] = 1
+            if mutate == 'active': state['isActive'] = True
+            if mutate == 'hardware': state['hardwareIdentity']['registryEntryID'] += 1
+            if mutate == 'identity': state['identityUUID'] = str(uuid.uuid4())
+            with self.subTest(mutate=mutate), self.assertRaises(RuntimeError):
+                G.stable_helper_loss_displays(self.expected, self.hardware, snapshot, reply)
+
+
+class OwnerNativeStopTests(unittest.TestCase):
+    def setUp(self):
+        expected = G.D.load_tool('test_diagnose_recovery_baseline').snapshot()
+        inner, external = expected['displays']
+        hardware = dict(bootSession=str(uuid.uuid4()), registryEntryID=1)
+        digest = 'a' * 64
+        self.site = dict(appSHA256=digest, arm64ImageUUID=str(uuid.uuid4()), nativeImageUUID=str(uuid.uuid4()),
+                         nativeBodyOffset=0x19C9A8, nativeInstruction=0x6DB923E9,
+                         nativeEntryOffset=0x166BBC, f1DispatchInstruction=0xD63F0100,
+                         f4DispatchInstruction=0xD63F0120,
+                         callerOffsets=dict(F1=0x5D6F4, F4=0x5B6E4))
+        record = dict(version=3, session=str(uuid.uuid4()), generation=1, phase='applying',
+                      sourceUnresolved=False, layoutPending=True,
+                      baseline=dict(main=inner['identityUUID'], origins=[
+                          inner['identityUUID'], dict(x=0, y=0), external['identityUUID'], dict(x=1728, y=0)]),
+                      applied=dict(main=external['identityUUID'], origins=[
+                          inner['identityUUID'], dict(x=-1728, y=0), external['identityUUID'], dict(x=0, y=0)]),
+                      internalDisplay=dict(identity=inner['identityUUID'], baseline=True, applied=False,
+                                           pending=True, hardwareIdentity=hardware))
+        processes = {}
+        for index, role in enumerate(G.ROLES):
+            processes[role] = dict(pid=111 + index, uid=os.getuid(), parentPID=110 + index,
+                                   startSeconds=10, startMicroseconds=index, executable='/test/Extilume')
+        stop = dict(processUniqueID=1, stopID=4, threadID=7, breakpointID=1, locationID=1,
+                    owner=processes['owner'], bootSession=hardware['bootSession'], session=record['session'],
+                    generation=1, hardwareBreakpoint=True, bodyImageUUID=self.site['nativeImageUUID'],
+                    bodyOffset=self.site['nativeBodyOffset'], instruction=self.site['nativeInstruction'],
+                    callerImageUUID=self.site['arm64ImageUUID'], callerOffset=self.site['callerOffsets']['F4'],
+                    unwoundCallerOffset=self.site['callerOffsets']['F4'])
+        dispatch = dict(processUniqueID=1, stopID=2, threadID=7, breakpointID=2, hardwareBreakpoint=True,
+                        owner=processes['owner'], bootSession=hardware['bootSession'],
+                        session=record['session'], generation=record['generation'],
+                        imageUUID=self.site['arm64ImageUUID'], offset=self.site['callerOffsets']['F4'] - 4,
+                        instruction=self.site['f4DispatchInstruction'], destinationImageUUID=self.site['nativeImageUUID'],
+                        destinationOffset=self.site['nativeEntryOffset'])
+        self.evidence = dict(branch='F4', appSHA256=digest, processes=processes, recordAtStop=record,
+                             expectedC=expected, internalHardwareIdentity=hardware, firstStop=stop,
+                             checkedStop=copy.deepcopy(stop), dispatchStop=dispatch)
+
+    def test_accepts_exact_native_stop_and_original_first_disable(self):
+        self.assertEqual(G.owner_native_stop(self.evidence, self.site),
+                         dict(stopVerified=True, branch='F4', hardwareAcceptance=False))
+
+    def test_rejects_stale_stop_wrong_context_and_wrong_images(self):
+        for changes in (
+            dict(stopID=5), dict(threadID=8), dict(hardwareBreakpoint=False),
+            dict(callerOffset=self.site['callerOffsets']['F1'], unwoundCallerOffset=self.site['callerOffsets']['F1']),
+            dict(unwoundCallerOffset=self.site['callerOffsets']['F1']),
+            dict(bodyOffset=self.site['nativeBodyOffset'] - 4), dict(instruction=0),
+            dict(bodyImageUUID=str(uuid.uuid4())), dict(callerImageUUID=str(uuid.uuid4())),
+            dict(session=str(uuid.uuid4())), dict(generation=2), dict(bootSession=str(uuid.uuid4())),
+        ):
+            example = copy.deepcopy(self.evidence)
+            example['checkedStop'].update(changes)
+            if not changes.keys() & {'stopID', 'threadID'}:
+                example['firstStop'].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                G.owner_native_stop(example, self.site)
+        self.evidence['processes']['helper']['parentPID'] = self.evidence['processes']['app']['pid']
+        with self.assertRaises(RuntimeError):
+            G.owner_native_stop(self.evidence, self.site)
+
+    def test_f4_requires_earlier_dispatch_stop_on_same_thread_and_exact_native_destination(self):
+        for changes in (
+            dict(stopID=4), dict(processUniqueID=2), dict(threadID=8), dict(breakpointID=1),
+            dict(generation=2), dict(destinationOffset=self.site['nativeEntryOffset']+4),
+            dict(destinationImageUUID=self.site['arm64ImageUUID']), dict(offset=self.site['callerOffsets']['F4']),
+            dict(instruction=0), dict(hardwareBreakpoint=False), dict(session=str(uuid.uuid4())),
+        ):
+            example = copy.deepcopy(self.evidence)
+            example['dispatchStop'].update(changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, 'owner-stop-dispatch-unbound'):
+                G.owner_native_stop(example, self.site)
+
+    def test_f1_requires_same_post_wake_responsibility_in_restoring(self):
+        example = self.evidence
+        example['branch'] = 'F1'
+        record = example['recordAtStop']
+        record.update(phase='restoring', generation=2)
+        record['applied']['origins'] = record['applied']['origins'][2:]
+        example['recordAfterWake'] = dict(record, phase='owned')
+        for name in ('firstStop', 'checkedStop'):
+            example[name].update(generation=2, callerOffset=self.site['callerOffsets']['F1'],
+                                 unwoundCallerOffset=self.site['callerOffsets']['F1'])
+        example['dispatchStop'].update(generation=2, offset=self.site['callerOffsets']['F1'] - 4,
+                                       instruction=self.site['f1DispatchInstruction'])
+        self.assertTrue(G.owner_native_stop(example, self.site)['stopVerified'])
+        dispatch = example['dispatchStop']
+        dispatch['instruction'] = self.site['f4DispatchInstruction']
+        with self.assertRaisesRegex(RuntimeError, 'owner-stop-dispatch-unbound'):
+            G.owner_native_stop(example, self.site)
+        dispatch['instruction'] = self.site['f1DispatchInstruction']
+        example['recordAtStop'] = dict(record, phase='restored')
+        with self.assertRaises(RuntimeError):
+            G.owner_native_stop(example, self.site)
+        example['recordAtStop'] = dict(record, generation=3)
+        with self.assertRaises(RuntimeError):
+            G.owner_native_stop(example, self.site)
+
+
+class PhysicalUnplugEndpointTests(unittest.TestCase):
+    def setUp(self):
+        expected = G.D.load_tool('test_diagnose_recovery_baseline').snapshot()
+        inner, outer = expected['displays']
+        hardware = dict(bootSession=str(uuid.uuid4()), registryEntryID=1)
+        state = dict(id=inner['id'], identityUUID=inner['identityUUID'], reportedIdentityUUID=inner['identityUUID'],
+                     isBuiltIn=True, isOnline=True, hardwareIdentity=hardware)
+
+        def clock(seconds):
+            ns = int(seconds * G.D.NS)
+            return dict(bootSession=hardware['bootSession'], continuousBeforeNanoseconds=ns,
+                        continuousAfterNanoseconds=ns + 1, awakeNanoseconds=ns)
+
+        def observation(start, end, display, inner_active):
+            return dict(start=clock(start), end=clock(end), snapshot=dict(displays=[dict(display)]),
+                        internal=dict(state={'_0': dict(state, isActive=inner_active)}))
+
+        actions = ('unplug-armed', 'unplug-confirmed', 'reconnect-armed', 'reconnect-confirmed')
+        self.evidence = dict(expectedC=expected, internalHardwareIdentity=hardware,
+            observations=[observation(100, 101, dict(outer, originX=0, isMain=True), False),
+                          observation(104, 105, inner, True), observation(107, 108, inner, True)],
+            markers=[dict(type='manual-connection-marker', clock='mach_continuous_time/ns', action=action,
+                          continuousNs=second * G.D.NS) for action, second in zip(actions, (102, 106, 110, 114))])
+
+    def test_unplug_fault_window_and_ten_second_budget_include_human_confirmation(self):
+        self.assertEqual(G.physical_unplug_endpoint(self.evidence), dict(
+            endpointVerified=True, faultEarliestNs=102 * G.D.NS, faultLatestNs=105 * G.D.NS + 1,
+            restorationVerifiedByNs=108 * G.D.NS + 1, conservativeElapsedNs=6 * G.D.NS + 1, sleepDeductionNs=0))
+
+    def test_old_readonly_unplug_with_inner_already_enabled_does_not_count(self):
+        self.evidence['observations'][0]['internal']['state']['_0']['isActive'] = True
+        with self.assertRaisesRegex(RuntimeError, 'invalid-helper-loss-displays'):
+            G.physical_unplug_endpoint(self.evidence)
+
+    def test_report_after_replug_or_before_first_absence_does_not_count(self):
+        for marker, at in ((1, 104), (2, 108)):
+            evidence = copy.deepcopy(self.evidence)
+            evidence['markers'][marker]['continuousNs'] = at * G.D.NS
+            with self.subTest(marker=marker), self.assertRaisesRegex(RuntimeError, 'unplug-readback-window-invalid'):
+                G.physical_unplug_endpoint(evidence)
+
+    def test_external_display_or_different_builtin_hardware_does_not_count(self):
+        evidence = copy.deepcopy(self.evidence)
+        evidence['observations'][1]['snapshot']['displays'].append(self.evidence['expectedC']['displays'][1])
+        with self.assertRaisesRegex(RuntimeError, 'unplug-physical-display-still-present'):
+            G.physical_unplug_endpoint(evidence)
+        self.evidence['observations'][2]['internal']['state']['_0']['hardwareIdentity'] = dict(
+            self.evidence['internalHardwareIdentity'], registryEntryID=2)
+        with self.assertRaisesRegex(RuntimeError, 'unplug-internal-proof-unverified'):
+            G.physical_unplug_endpoint(self.evidence)
+
+    def test_sleep_changed_boot_and_excess_elapsed_do_not_count(self):
+        for case, reason in (('sleep', 'unplug-readback-crossed-sleep'), ('boot', 'unplug-boot-changed'),
+                             ('slow', 'unplug-recovery-time-exceeded')):
+            evidence = copy.deepcopy(self.evidence)
+            _, first, last = evidence['observations']
+            if case == 'sleep':
+                last['end']['awakeNanoseconds'] -= 1_000
+            elif case == 'boot':
+                first['start']['bootSession'] = str(uuid.uuid4())
+            else:
+                evidence['markers'][0]['continuousNs'] -= 4 * G.D.NS
+                for edge in ('start', 'end'):
+                    for key in ('continuousBeforeNanoseconds', 'continuousAfterNanoseconds', 'awakeNanoseconds'):
+                        evidence['observations'][0][edge][key] -= 4 * G.D.NS
+            with self.subTest(case=case), self.assertRaisesRegex(RuntimeError, reason):
+                G.physical_unplug_endpoint(evidence)
+
+
+class HelperResourceTests(unittest.TestCase):
+    def setUp(self):
+        self.binding = dict(pid=42, uid=os.getuid(), parentPID=41, startSeconds=1,
+                            startMicroseconds=0, executable='/tmp/helper')
+        self.first = dict(binding=self.binding, sampledNs=1_000_000_000, imageUUID='a' * 32,
+                          processStart=100, residentBytes=2**20, userTicks=100, systemTicks=50,
+                          idleWakeups=10, interruptWakeups=20, timebaseNumer=125, timebaseDenom=3)
+        self.last = dict(self.first, sampledNs=3_000_000_000, residentBytes=2 * 2**20,
+                         userTicks=24_000_100, systemTicks=50, idleWakeups=16, interruptWakeups=24)
+
+    def test_interval_reports_separate_metrics_without_identity(self):
+        self.assertEqual(G.helper_resource_interval(self.first, self.last), dict(
+            observedSeconds=2.0, startRssMiB=1.0, endRssMiB=2.0, cpuSeconds=1.0,
+            averageSingleCorePercent=50.0, idleWakeups=6, idleWakeupsPerSecond=3.0,
+            interruptWakeups=4, interruptWakeupsPerSecond=2.0))
+
+    def test_interval_rejects_changed_identity_nonpositive_duration_and_counter_regression(self):
+        for key, value, error in (
+            ('binding', dict(self.binding, startSeconds=2), 'resource-identity-changed'),
+            ('imageUUID', 'b' * 32, 'resource-identity-changed'),
+            ('processStart', 101, 'resource-identity-changed'),
+            ('timebaseNumer', 1, 'resource-identity-changed'),
+            ('sampledNs', self.first['sampledNs'], 'resource-duration-invalid'),
+            ('userTicks', 99, 'resource-counter-regressed'),
+            ('interruptWakeups', 19, 'resource-counter-regressed'),
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, error):
+                G.helper_resource_interval(self.first, dict(self.last, **{key: value}))
+
+    def test_kernel_sample_of_current_process(self):
+        binding = G.read_process_identity(os.getpid())
+        first = G.sample_helper_resources(binding)
+        last = G.sample_helper_resources(binding)
+        self.assertEqual(first['binding'], binding)
+        self.assertGreater(first['processStart'], 0)
+        self.assertGreater(first['residentBytes'], 0)
+        self.assertGreater(G.helper_resource_interval(first, last)['observedSeconds'], 0)
+
+    def test_sample_rejects_identity_change_after_kernel_read(self):
+        binding = G.read_process_identity(os.getpid())
+        changed = dict(binding, startMicroseconds=(binding['startMicroseconds'] + 1) % 1_000_000)
+        with patch.object(G, 'read_process_identity', side_effect=[binding, changed]):
+            with self.assertRaisesRegex(RuntimeError, 'resource-process-changed'):
+                G.sample_helper_resources(binding)
 
 
 class BatchGateTests(unittest.TestCase):
@@ -527,6 +810,29 @@ class BatchGateTests(unittest.TestCase):
             self.gate.request('start',lambda: self.fail('must not dispatch'),lambda:True)
         value=dict(self.processes[10],uid=os.getuid()+1)
         with self.assertRaisesRegex(RuntimeError,'invalid-process-binding'): G.process_key(value)
+
+    def test_f4_checks_exact_debugserver_only_while_owner_is_traced(self):
+        self.gate.initial_owner_complete = True
+        tracer = dict(self.processes[11], pid=15, parentPID=os.getpid(), executable=str(self.root/'debugserver'))
+        self.processes[15] = tracer.copy()
+        self.processes[11]['parentPID'] = 15
+        with self.assertRaisesRegex(RuntimeError, 'process-reused-or-changed'):
+            self.gate.check_roles(('owner',))
+        with patch.object(G, '_query_process_info', return_value=SimpleNamespace(flags=2)) as info:
+            with self.gate.observe_traced_owner(Path(tracer['executable'])):
+                self.gate.check_roles(G.ROLES)
+                self.assertEqual(self.gate.roles['owner']['parentPID'], 10)
+                for process, field in ((11, 'startMicroseconds'), (15, 'startMicroseconds'), (12, 'parentPID')):
+                    with self.subTest(process=process, field=field):
+                        self.processes[process][field] += 1
+                        with self.assertRaisesRegex(RuntimeError, 'process-reused-or-changed|owner-complete-tracer-unbound'):
+                            self.gate.check_roles(G.ROLES)
+                        self.processes[process][field] -= 1
+                info.return_value.flags = 0
+                with self.assertRaisesRegex(RuntimeError, 'owner-complete-tracer-unbound'):
+                    self.gate.check_roles(('owner',))
+        with self.assertRaisesRegex(RuntimeError, 'process-reused-or-changed'):
+            self.gate.check_roles(('owner',))
 
     def test_wake_deadline_is_the_earlier_absolute_limit(self):
         for action in G.ACTIONS[:3]: self.gate.request(action,lambda:True,lambda:True)
@@ -1195,6 +1501,33 @@ class LifecyclePipeTests(unittest.TestCase):
 
 
 class KernelIdentityTests(unittest.TestCase):
+    def test_known_read_only_witness_can_exit_during_second_sample(self):
+        identity = dict(pid=10, uid=os.getuid(), parentPID=9, startSeconds=10, startMicroseconds=1)
+        witness = dict(identity, executable='/fixture')
+        live = SimpleNamespace(**identity, status=2)
+        zombie = SimpleNamespace(**dict(identity, parentPID=1), status=5)
+        for after in (None, zombie):
+            with self.subTest(after=after), patch.object(G, '_query_process_info', side_effect=[live, after]), \
+                 patch.object(G.D.Mac, 'pid_path', return_value='/fixture'):
+                self.assertIsNone(G.read_process_identity(10, known_witness=witness))
+        with patch.object(G, '_query_process_info', side_effect=[live, live, None]), \
+             patch.object(G.D.Mac, 'pid_path', side_effect=['/fixture', None]):
+            self.assertIsNone(G.read_process_identity(10, known_witness=witness))
+
+    def test_known_read_only_witness_rejects_changed_identity_before_disappearance(self):
+        identity = dict(pid=10, uid=os.getuid(), parentPID=9, startSeconds=10, startMicroseconds=1)
+        witness = dict(identity, executable='/fixture')
+        for changed, status in ((dict(startMicroseconds=2), 5), (dict(parentPID=1), 2)):
+            with self.subTest(changed=changed), patch.object(G, '_query_process_info', side_effect=[
+                SimpleNamespace(**dict(identity, **changed), status=status), None
+            ]):
+                with self.assertRaisesRegex(RuntimeError, 'process-reused-or-changed'):
+                    G.read_process_identity(10, known_witness=witness)
+        with patch.object(G, '_query_process_info', side_effect=[SimpleNamespace(**identity, status=2), None]), \
+             patch.object(G.D.Mac, 'pid_path', return_value='/other'):
+            with self.assertRaisesRegex(RuntimeError, 'process-reused-or-changed'):
+                G.read_process_identity(10, known_witness=witness)
+
     def test_reused_process_during_read_is_rejected(self):
         before = dict(pid=10, uid=os.getuid(), parentPID=9, startSeconds=10, startMicroseconds=1)
         with patch.object(G, '_read_process_info', side_effect=[before, dict(before, startMicroseconds=2)]), \

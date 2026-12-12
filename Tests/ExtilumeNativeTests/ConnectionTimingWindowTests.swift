@@ -61,6 +61,23 @@ final class ConnectionTimingWindowTests: XCTestCase {
         }
     }
 
+    func testSynchronizedWindowRequiresEachReadbackBeforeItsNextAction() async {
+        var actions: [ConnectionTimingAction] = []
+        let controller = ConnectionTimingWindowController(synchronizeRecoveryReadbacks: true,
+            record: { actions.append($0) }, finish: {})
+        controller.actionButtons[0].performClick(nil)
+        controller.recoveryReadbackCompleted(before: .armReconnect)
+        XCTAssertEqual(controller.actionButtons.map(\.isEnabled), [false, false, false, false])
+        controller.recoveryReadbackCompleted(before: .confirmUnplug)
+        controller.actionButtons[1].performClick(nil)
+        XCTAssertEqual(actions, [.armUnplug, .confirmUnplug])
+        XCTAssertTrue(controller.actionButtons.allSatisfy { !$0.isEnabled })
+        controller.recoveryReadbackCompleted(before: .armReconnect)
+        controller.actionButtons[2].performClick(nil)
+        controller.actionButtons[3].performClick(nil)
+        XCTAssertEqual(actions, [.armUnplug, .confirmUnplug, .armReconnect, .confirmReconnect])
+    }
+
     func testCloseBeforeFirstActionFinishesOnceAndDisablesMarking() async {
         var calls = 0
         var finishes = 0

@@ -39,9 +39,11 @@ final class InternalApplicationController: PrimaryApplicationControlling {
     private var finalization = InternalApplicationFinalization()
     private var workerRun = UUID()
     private var quitDeadline: UInt64?
+    private var quitStopStartedAt: UInt64?
     private var faultedQuitCandidate = false
     private var faultedStopReceived = false
     private var verifiedExitRecord: RecoveryRecord?
+    private var physicalUnplugExitSnapshot: Snapshot?
 
     init(
         directory: URL,
@@ -98,18 +100,50 @@ final class InternalApplicationController: PrimaryApplicationControlling {
         send(.confirmUser)
     }
 
+    func verifyClearedHelperFault() throws {
+        guard workerPID == nil, helperPID == nil, !launchInProgress, !verificationInProgress, !quitting,
+              try RecoveryStore(directory: directory).load() == nil else { throw RecoveryError.invalidTransition }
+    }
+
     func quitApplication(completion: @escaping @Sendable (Bool) -> Void) {
+        beginQuit(verifiedRecord: nil, reconnectedSnapshot: nil, deadline: nil, completion: completion)
+    }
+
+    var isReadyForPhysicalUnplugQuit: Bool {
+        workerPID == nil && helperPID == nil && !launchInProgress && !verificationInProgress && !quitting
+    }
+
+    func quitAfterPhysicalUnplug(_ request: InternalDisableBatchBudget.PhysicalUnplugQuit,
+                                 completion: @escaping @Sendable (Bool) -> Void) {
+        do {
+            guard isReadyForPhysicalUnplugQuit,
+                  let stored = try RecoveryStore(directory: directory).loadWithOriginalBytes(),
+                  stored.record.canClear, stored.record.independentGuardVerified == true,
+                  layoutCloseoutSHA256(stored.bytes) == request.recordSHA256 else { completion(false); return }
+            beginQuit(verifiedRecord: stored.record, reconnectedSnapshot: request.reconnectedSnapshot,
+                      deadline: request.deadlineNanoseconds, completion: completion)
+        } catch { completion(false) }
+    }
+
+    private func beginQuit(verifiedRecord: RecoveryRecord?, reconnectedSnapshot: Snapshot?, deadline: UInt64?,
+                           completion: @escaping @Sendable (Bool) -> Void) {
         guard !quitting else { completion(false); return }
         quitCompletion = completion
         quitting = true
         let request = finalization.beginQuit()
+        let remaining: UInt64
         do {
-            let (deadline, overflow) = try now().addingReportingOverflow(10_000_000_000)
+            let current = try now()
+            let (localDeadline, overflow) = current.addingReportingOverflow(10_000_000_000)
             guard !overflow else { throw ClockError.overflow }
-            quitDeadline = deadline
+            let bounded = min(localDeadline, deadline ?? localDeadline)
+            guard current < bounded else { throw GuardError.suspended }
+            quitDeadline = bounded
+            remaining = bounded - current
         } catch { finishQuit(success: false, status: .quitFailed); return }
         faultedQuitCandidate = false
-        if workerPID == nil && !launchInProgress && !verificationInProgress { verifiedExitRecord = nil }
+        if workerPID == nil && !launchInProgress && !verificationInProgress { verifiedExitRecord = verifiedRecord }
+        physicalUnplugExitSnapshot = reconnectedSnapshot
         quitWatchdog?.cancel()
         let watchdog = DispatchWorkItem { @Sendable [weak self] in
             Self.onMainRunLoop { [weak self] in
@@ -118,14 +152,20 @@ final class InternalApplicationController: PrimaryApplicationControlling {
             }
         }
         quitWatchdog = watchdog
-        DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: watchdog)
+        DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(remaining)), execute: watchdog)
         publish(.restoringAndQuitting)
         if workerPID != nil {
             guard channel != nil else { finishQuit(success: false, status: .quitFailed); return }
+            do { quitStopStartedAt = try now() }
+            catch { finishQuit(success: false, status: .quitFailed); return }
             send(.stop)
             return
         }
         guard !launchInProgress else { return }
+        if let verifiedRecord {
+            launch(.verifyRestored(verifiedRecord))
+            return
+        }
         do {
             let store = try RecoveryStore(directory: directory)
             guard try store.load() != nil else {
@@ -273,9 +313,29 @@ final class InternalApplicationController: PrimaryApplicationControlling {
             var status: Int32 = 0
             var result: pid_t
             repeat { result = waitpid(pid, &status, 0) } while result == -1 && errno == EINTR
+            let exitStatus = status
             let succeeded = result == pid && status == 0
+            let initialOwnerFaultObservedAt = result == pid && status == InternalDisableBatchBudget.initialOwnerFaultExitStatus << 8
+                ? try? ContinuousClock.nanoseconds() : nil
+            let completeFaultObservedAt = result == pid && status == SIGKILL
+                ? try? ContinuousClock.nanoseconds() : nil
             Self.onMainRunLoop { [weak self] in
-                guard let self, self.workerRun == run else { return }
+                guard let self, self.workerRun == run, self.workerPID == pid else { return }
+                if let initialOwnerFaultObservedAt {
+                    traceInternalLifecycle(.initialOwnerFaultExitObserved, observedAt: initialOwnerFaultObservedAt)
+                }
+                if let completeFaultObservedAt,
+                   (try? InternalDisableBatchBudget.configured()?.recordInitialOwnerCompleteExit(
+                       ownerPID: pid, status: exitStatus, observedAt: completeFaultObservedAt)) == true {
+                    traceInternalLifecycle(.initialOwnerCompleteFaultExitObserved, observedAt: completeFaultObservedAt)
+                }
+                if let completeFaultObservedAt, self.quitting, self.quitIsCurrent(self.finalization.request),
+                   let started = self.quitStopStartedAt, let deadline = self.quitDeadline,
+                   (try? InternalDisableBatchBudget.configured()?.recordWakeRestorationOwnerExit(
+                       ownerPID: pid, status: exitStatus, observedAt: completeFaultObservedAt,
+                       quitStartedAt: started, quitDeadline: deadline)) == true {
+                    traceInternalLifecycle(.wakeRestorationOwnerFaultExitObserved, observedAt: completeFaultObservedAt)
+                }
                 self.workerDidExit(pid, succeeded: succeeded)
             }
         }
@@ -519,6 +579,11 @@ final class InternalApplicationController: PrimaryApplicationControlling {
         let store = try RecoveryStore(directory: directory)
         try store.acquireExclusiveOwnership()
         guard try store.load() == record, quitIsCurrent(request) else { throw RecoveryError.unfinishedTransaction }
+        if let physicalUnplugExitSnapshot {
+            guard try freshSnapshot().displays.sorted(by: { $0.id < $1.id })
+                == physicalUnplugExitSnapshot.displays.sorted(by: { $0.id < $1.id }), quitIsCurrent(request)
+            else { throw RecoveryError.unresolvedSource }
+        }
         if record != nil, restorationReceipt != nil {
             guard let record, let expected, workerExited,
                   helperExited || (recoveryOnly && helperPID == nil && orderlyFinished), channelDrained,
@@ -594,7 +659,9 @@ final class InternalApplicationController: PrimaryApplicationControlling {
         let completion = quitCompletion
         quitCompletion = nil
         quitting = false
+        quitStopStartedAt = nil
         faultedQuitCandidate = false
+        physicalUnplugExitSnapshot = nil
         finalization.cancelQuit()
         if !success { publish(status) }
         guard let completion else { return }

@@ -4,6 +4,31 @@ import XCTest
 
 @MainActor
 final class RecoveryConfirmationWindowTests: XCTestCase {
+    func testReadbackGateBlocksDirectActionUntilReadyAndCannotReopenAfterFinish() async {
+        var calls = 0
+        var finishes = 0
+        let controller = RecoveryConfirmationWindowController(waitForReadback: true, record: { calls += 1 }, finish: { finishes += 1 })
+        XCTAssertFalse(controller.confirmButton.isEnabled)
+        _ = controller.perform(NSSelectorFromString("confirmRecovery"))
+        XCTAssertEqual(calls, 0)
+        controller.recoveryReadbackCompleted()
+        XCTAssertTrue(controller.confirmButton.isEnabled)
+        _ = controller.perform(NSSelectorFromString("confirmRecovery"))
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(finishes, 1)
+        controller.recoveryReadbackCompleted()
+        XCTAssertFalse(controller.confirmButton.isEnabled)
+        _ = controller.perform(NSSelectorFromString("confirmRecovery"))
+        XCTAssertEqual(calls, 1)
+
+        let cancelled = RecoveryConfirmationWindowController(waitForReadback: true, record: { calls += 1 }, finish: {})
+        cancelled.endButton.performClick(nil)
+        cancelled.recoveryReadbackCompleted()
+        _ = cancelled.perform(NSSelectorFromString("confirmRecovery"))
+        XCTAssertFalse(cancelled.confirmButton.isEnabled)
+        XCTAssertEqual(calls, 1)
+    }
+
     func testLoadingDoesNotRecordOrProvideDefaultConfirmation() async throws {
         var calls = 0
         var finishes = 0

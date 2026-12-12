@@ -26,6 +26,17 @@ final class ApplicationAutomationTests: XCTestCase {
         XCTAssertEqual(options.bundleID, "test.app")
     }
 
+    func testClearedHelperFaultQuitNeedsExactTargetWithoutWritePermission() throws {
+        for action in [quitClearedHelperFaultAction, quitRestoredUnplugAction] {
+            let args = ["--control", action]
+            XCTAssertThrowsError(try ApplicationAutomationOptions(arguments: args))
+            XCTAssertThrowsError(try ApplicationAutomationOptions(arguments: args + ["--allow-display-write"]))
+            let options = try ApplicationAutomationOptions(arguments: args + ["--target-process", "123:456:789"])
+            XCTAssertEqual(options.request.target?.pid, 123)
+            XCTAssertFalse(options.request.allowDisplayWrite)
+        }
+    }
+
     func testTargetBindingParsesWithoutGrantingWritePermission() throws {
         let target = try ApplicationAutomationTarget(parsing: "123:456:789")
         let options = try ApplicationAutomationOptions(arguments: ["--control", "status", "--target-process", "123:456:789", "--bundle-id", "test.app"])

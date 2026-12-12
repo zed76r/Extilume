@@ -28,6 +28,75 @@ final class InternalLinkReconfigurationTests: XCTestCase {
         }
     }
 
+    private func verifyingWithAudioPrefix(_ audioCandidates: [UInt64] = [101, 202, 303]) -> InternalLinkReconfiguration {
+        var state = collecting(at: 1_000_000_000)
+        var at: UInt64 = 1_001_000_000
+        for code in video.prefix(2) {
+            for id: UInt64 in [101, 202, 303] {
+                XCTAssertTrue(send(&state, id, code, at: at))
+                at += 1_000_000
+            }
+        }
+        for code in video.prefix(2) {
+            for id in audioCandidates {
+                XCTAssertTrue(send(&state, id, code, .zero, at: at))
+                at += 1_000_000
+            }
+        }
+        for code in video.suffix(2) {
+            for id: UInt64 in [101, 202, 303] {
+                XCTAssertTrue(send(&state, id, code, at: at))
+                at += 1_000_000
+            }
+        }
+        XCTAssertTrue(state.endNative(succeeded: true, at: 1_030_000_000))
+        return state
+    }
+
+    func testAudioContinuationAfterNativeReturnKeepsOriginalPendingTimeUntilVerification() {
+        var state = verifyingWithAudioPrefix()
+        let firstPendingAt = state.firstPendingAt
+        XCTAssertEqual(firstPendingAt, 1_001_000_000)
+        for (offset, id) in [UInt64(101), 202, 303].enumerated() {
+            XCTAssertTrue(send(&state, id, video[2], .zero, at: 1_037_800_000 + UInt64(offset)))
+            XCTAssertEqual(state.firstPendingAt, firstPendingAt)
+        }
+        for (offset, id) in [UInt64(101), 202, 303].enumerated() {
+            XCTAssertTrue(send(&state, id, video[3], .zero, at: 1_037_800_010 + UInt64(offset)))
+            XCTAssertEqual(state.firstPendingAt, firstPendingAt)
+        }
+        XCTAssertTrue(state.verify(at: 1_038_000_000))
+        XCTAssertFalse(send(&state, 101, video[2], .zero, at: 1_039_000_000))
+    }
+
+    func testAudioContinuationRejectsMissingPrefixWrongCandidateAndUnexpectedMessages() {
+        for (id, code, argument) in [
+            (UInt64(303), video[2], ConnectionObservedArgument.zero),
+            (404, video[2], .zero),
+            (101, video[0], .zero),
+            (101, video[3], .zero),
+            (101, video[2], .one),
+            (101, UInt32(0xe0115002), .zero),
+            (101, video[2], .other),
+        ] {
+            var state = verifyingWithAudioPrefix([101, 202])
+            XCTAssertFalse(send(&state, id, code, argument, at: 1_037_800_000))
+            XCTAssertEqual(state.phase, .failed)
+            XCTAssertEqual(state.firstPendingAt, 1_001_000_000)
+        }
+        var duplicate = verifyingWithAudioPrefix()
+        XCTAssertTrue(send(&duplicate, 101, video[2], .zero, at: 1_037_800_000))
+        XCTAssertFalse(send(&duplicate, 101, video[2], .zero, at: 1_037_800_001))
+        XCTAssertEqual(duplicate.firstPendingAt, 1_001_000_000)
+    }
+
+    func testAudioContinuationCannotExtendOriginalDeadline() {
+        var state = verifyingWithAudioPrefix()
+        XCTAssertFalse(send(&state, 101, video[2], .zero, at: 11_001_000_000))
+        XCTAssertEqual(state.phase, .failed)
+        XCTAssertEqual(state.firstPendingAt, 1_001_000_000)
+    }
+
     func testThreeVideoCyclesAndAudioPrefixRemainPendingUntilReadback() {
         var state = collecting()
         cycle(&state, 101, from: 101)
