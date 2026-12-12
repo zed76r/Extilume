@@ -302,6 +302,30 @@ final class GuardRecoveryTests: XCTestCase {
             let different = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: object))
             XCTAssertThrowsError(try anchor.isWaiting(current: different, internalState: state, record: record), key)
         }
+        for (key, code) in [("id", "wake-external-identity"), ("isActive", "wake-external-inactive"),
+                            ("mode", "wake-external-mode"), ("originX", "wake-external-layout"),
+                            ("extra", "wake-display-set")] {
+            var displays = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(full.displays)) as? [[String: Any]])
+            switch key {
+            case "extra": displays.append(displays[1])
+            case "isActive": displays[1][key] = false
+            case "mode":
+                var mode = try XCTUnwrap(displays[1][key] as? [String: Any])
+                mode["refreshRate"] = 30
+                displays[1][key] = mode
+            default: displays[1][key] = 999
+            }
+            let current = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: ["displays": displays]))
+            if key == "id" || key == "extra" {
+                XCTAssertThrowsError(try anchor.isWaiting(current: current, internalState: state, record: record, pausedReadiness: true))
+            } else {
+                XCTAssertTrue(try anchor.isWaiting(current: current, internalState: state, record: record, pausedReadiness: true))
+                XCTAssertThrowsError(try anchor.verifyComplete(current: current, record: record))
+            }
+            XCTAssertThrowsError(try anchor.isWaiting(current: current, internalState: state, record: record)) {
+                XCTAssertEqual(snapshotWitnessFailureCode($0), code)
+            }
+        }
         var changed = record
         changed.beginRestoration()
         XCTAssertThrowsError(try anchor.isWaiting(current: full, internalState: state, record: changed))

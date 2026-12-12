@@ -1,6 +1,6 @@
 # App证据汇总与准入结论（2026-10-25）
 
-**主体任务：23/23完成；日用准入：No-Go，未通过。** 原App账本23/24中的5.5已完整迁入[独立恢复提案4.4](../openspec/changes/fix-internal-display-recovery/tasks.md#4-真实画面与恢复准入)，保留原ID及未验证结论，不计为通过。主体实现18/18、5.1菜单呈现／交互、5.2、5.3、5.4功能覆盖及5.6汇总／核对已闭合；独立提案当前7/15（离线分析、责任阶段修复、App／主辅契约、工具核对及Dg1离线准备），发布仍须联合验收及恢复必需证据合格。
+**主体任务 23/23 完成，允许日用，完整联合验收未通过。** 原 App 5.5 经[恢复提案 4.4](../openspec/changes/archive/2026-12-12-fix-internal-display-recovery/tasks.md)移交至[后续验收 4.4](../openspec/changes/verify-internal-display-recovery-release/tasks.md)，原判及历史证据保留。
 
 ## 5.1完整菜单呈现与交互（2026-10-25）
 

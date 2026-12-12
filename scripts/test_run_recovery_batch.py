@@ -12,7 +12,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 spec = importlib.util.spec_from_file_location('runner', Path(__file__).with_name('run-recovery-batch.py'))
@@ -21,6 +21,17 @@ spec.loader.exec_module(R)
 G = R.G
 FIX = G.D.load_tool('test_calibrate_recovery_clock')
 SNAP = G.D.load_tool('test_diagnose_recovery_baseline')
+
+
+def wake_reply(*times):
+    states = [('wakeRecovery', ['quit']),
+              ('manualConfiguration', ['apply-externalOnly', 'quit', 'confirm-configuration', 'retry']),
+              ('applying', ['quit']), ('applied', ['apply-externalOnly', 'quit', 'restore-for-configuration'])]
+    history = [dict(continuousNs=at, sessionState={status: {}}, actions=actions, appliedCheckmark=status == 'applied',
+               selectedMode='externalOnly', stateMode='externalOnly', requiresExplicitActivation=False)
+               for at, (status, actions) in zip(times, states)]
+    return dict({k: v for k, v in history[-1].items() if k not in ('continuousNs', 'appliedCheckmark')},
+                result='status', wakeStates=history)
 
 
 class InitialOwnerFaultCollectionTests(unittest.TestCase):
@@ -110,7 +121,7 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
             return dict(event=self.visual_answer, continuousNs=self.time)
 
     def quit(self, action):
-        self.assertEqual(action, R.WAKE_OWNER_EXIT_ACTION if self.quit_prefix == 'f1' else R.INITIAL_OWNER_EXIT_ACTION)
+        self.assertEqual(action, R.WAKE_OWNER_EXIT_ACTION if self.quit_prefix in ('f1', 'f2') else R.INITIAL_OWNER_EXIT_ACTION)
         self.quit_actions.append(action)
         request = G.D.CLOCK.load_private(self.directory / (self.quit_prefix + '-quit-request.json'))
         self.assertEqual(request['recordSHA256'], G.D.digest(self.record_path))
@@ -142,6 +153,27 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
         self.assertEqual(self.quit_actions, [R.INITIAL_OWNER_EXIT_ACTION])
         self.assertTrue(self.terminal_verified)
 
+    def test_an_unsafe_intermediate_status_cannot_be_hidden_by_later_readiness(self):
+        ready = self.gate.control_application('status')
+        unsafe = dict(ready, initialOwnerFaultQuitReady=False, actions=['apply-externalOnly'])
+        with patch.object(self.gate, 'control_application', side_effect=[unsafe, ready]) as status:
+            with self.assertRaisesRegex(RuntimeError, 'initial-owner-application-not-blocked'):
+                self.run_fault()
+        status.assert_called_once_with('status')
+        self.assertEqual(self.quit_actions, [])
+        self.assertTrue(self.record_path.exists())
+
+    def test_exit_can_precede_pipe_delivery_of_current_helper_verification(self):
+        self.gate.native_events = [
+            dict(role='helper', stage='restorationVerified', continuousNs=6),
+            dict(role='controller', stage='wakeOwnerCompleteFaultExitObserved', continuousNs=9)]
+        def deliver():
+            self.gate.native_events.append(dict(role='helper', stage='restorationVerified', continuousNs=11))
+        self.backend.wait = deliver
+        with patch.object(G, 'process_has_exited', return_value=True):
+            self.backend.wait_for_helper_recovery('wakeOwnerCompleteFaultExitObserved', 8, self.time + 100)
+        self.assertEqual(len(self.gate.native_events), 3)
+
     def test_stale_preparation_does_not_dispatch_the_fault(self):
         self.ready['owner']['startSeconds'] += 2
         self.ready_path.write_text(json.dumps(self.ready))
@@ -160,6 +192,27 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
         self.assertFalse((self.directory / 'initial-owner-fault-authorized.json').exists())
         self.assertNotIn('faultHandoffRequired', self.backend.report)
 
+    def test_rescue_at_final_stop_prevents_termination_even_after_durable_proof(self):
+        def rescue(force=False):
+            self.tick()
+            if (self.directory / 'f4-owner-termination.json').exists():
+                raise RuntimeError('rescue')
+        self.backend.tick = rescue
+        with self.assertRaisesRegex(RuntimeError, 'rescue'):
+            self.run_complete_fault()
+        self.assertFalse(self.injected)
+        self.assertNotIn('faultHandoffRequired', self.backend.report)
+
+    def test_cancel_before_releasing_first_disable_keeps_it_unconsumed(self):
+        def cancel():
+            if (self.directory / '.initial-owner-complete-authorized.pending').exists():
+                raise RuntimeError('cancel')
+        self.backend.require_initial_owner_visual_waiting = cancel
+        with self.assertRaisesRegex(RuntimeError, 'cancel'):
+            self.run_complete_fault()
+        self.assertFalse((self.directory / 'initial-owner-complete-authorized.json').exists())
+        self.assertEqual(self.gate.native_disable_count, 0)
+
     def test_missing_independent_helper_proof_keeps_record_and_skips_quit(self):
         del self.restored['independentGuardVerified']
         with self.assertRaisesRegex(RuntimeError, 'initial-owner-restored-record-unbound'):
@@ -175,13 +228,79 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
         self.assertFalse(self.backend.report['faultPhysicalEndpointVerified'])
         self.assertTrue(self.backend.report['f3ExitVerified'])
         self.assertIsNone(G.D.CLOCK.load_private(self.backend.bundle / 'f3-clock.json')['confirmation'])
+        self.assertIn('softwareReadbackUpperNs', self.backend.report)
+        self.assertNotIn('confirmedReadbackUpperNs', self.backend.report)
         self.assertEqual(self.quit_actions, [R.INITIAL_OWNER_EXIT_ACTION])
 
-    def run_complete_fault(self, *, change_stop=False, missing_exit=False, late_dispatch=False):
-        self.quit_prefix = 'f4'
-        self.ready_path.rename(self.directory / 'initial-owner-complete-ready.json')
+    def test_bad_visual_reply_preserves_only_independently_verified_exit(self):
+        with patch.object(self.backend, 'confirm_initial_owner_visual',
+                          side_effect=RuntimeError('initial-owner-visual-order-invalid')):
+            self.assertTrue(self.run_fault())
+        self.assertEqual(self.backend.report['confirmationOutcome'], 'invalid-response')
+        self.assertFalse(self.backend.report['faultPhysicalEndpointVerified'])
+        self.assertTrue(self.terminal_verified)
+        self.assertEqual(self.quit_actions, [R.INITIAL_OWNER_EXIT_ACTION])
+
+    def test_on_time_click_does_not_cover_a_late_second_readback(self):
+        read = self.backend.read_C
+        def late_read(phase):
+            if phase == 'f3-final':
+                self.time += 10 * G.D.NS
+            return read(phase)
+        self.backend.read_C = late_read
+        self.assertTrue(self.run_fault())
+        self.assertGreaterEqual(self.backend.report['confirmedReadbackUpperNs'], 10 * G.D.NS)
+        self.assertFalse(self.backend.report['faultPhysicalEndpointVerified'])
+        self.assertTrue(self.terminal_verified)
+        self.assertEqual(self.quit_actions, [R.INITIAL_OWNER_EXIT_ACTION])
+
+    def test_rescue_during_visual_wait_does_not_continue_to_verified_quit(self):
+        with patch.object(self.backend, 'confirm_initial_owner_visual', side_effect=RuntimeError('rescue')):
+            with self.assertRaisesRegex(RuntimeError, 'rescue'):
+                self.run_fault()
+        self.assertEqual(self.quit_actions, [])
+        self.assertTrue(self.record_path.exists())
+
+    def run_complete_fault(self, *, wake=False, stale=False, change_stop=False, missing_exit=False, late_dispatch=False,
+                           unsafe_actions=False):
+        prefix = self.quit_prefix = 'f2' if wake else 'f4'
+        name = 'wake-owner-complete' if wake else 'initial-owner-complete'
+        confirmed = None
+        if wake:
+            record = self.ready['applying']
+            confirmed = dict(record, phase='owned', layoutPending=False, preDisableLayout=record['applied'],
+                applied=dict(record['applied'], origins=record['applied']['origins'][2:]),
+                internalDisplay=dict(record['internalDisplay'], pending=False))
+            record['generation'] = 2
+            self.restored['generation'] = 2
+            self.record_path.write_text(json.dumps(record))
+            self.ready.update(wakeAtNanoseconds=self.time - 3, configurationReadyAtNanoseconds=self.time)
+            self.ready_path.write_text(json.dumps(self.ready))
+            self.backend.field['scope'] = R.WAKE_OWNER_COMPLETE_SCOPE
+            self.gate.wake_owner_complete = True
+            self.gate.next_action, self.gate.confirmed_requests, self.gate.native_disable_count = 4, 3, 1
+            self.gate.dispatched_controls = {'start', 'restore', 'confirm-user'}
+            self.gate.request_event_start, self.gate.requested_at = 0, self.time - 5
+            self.gate.wake, self.gate.power_event = self.time - 3 + int(stale), {}
+            self.gate.native_events = [dict(role='controller', stage=stage, continuousNs=at)
+                for at, stage in zip((self.time - 4, self.time - 3, self.time - 2, self.time),
+                    ('sleepRequested', 'systemHasPoweredOn', 'wakeTopologyReady', 'pauseVerificationFinished'))]
+            self.gate.verify_wake_preparation = lambda *args, **kw: G.RecoveryBatchGate.verify_wake_preparation(
+                self.gate, *args, **kw)
+            self.gate.native_events.append(dict(role='controller', stage='wakeReapplicationStarted', continuousNs=self.time))
+            self.gate.sleep_stop, self.gate.return_to_primary, self.gate.journal = None, False, self.backend.journal
+            self.gate.require_app_actions = lambda *args: G.RecoveryBatchGate.require_app_actions(self.gate, *args)
+            self.gate.verify_wake_states = lambda reply: G.RecoveryBatchGate.verify_wake_states(self.gate, reply)
+            preparing = wake_reply(self.time - 4, self.time, self.time)
+            if unsafe_actions:
+                preparing['wakeStates'][0]['actions'].append('apply-externalOnly')
+            replies = iter([wake_reply(self.time - 4), wake_reply(self.time - 4, self.time), preparing])
+            self.gate.control_application = lambda _: next(replies) if not self.injected else dict(wakeRestorationOwnerFaultQuitReady=True,
+                sessionState={'recoveryIncomplete': {}}, actions=['retry-recovery'], selectedMode='externalOnly',
+                stateMode='externalOnly', requiresExplicitActivation=False)
+        self.ready_path.rename(self.directory / (name + '-ready.json'))
         self.gate.initial_owner_loss = False
-        self.gate.initial_owner_complete = True
+        self.gate.initial_owner_complete = not wake
         self.gate.native_disable_pending = False
         self.gate.complete_fault_at = None
         self.gate.binaries = {'owner': {'sha256': 'a' * 64}}
@@ -198,6 +317,7 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
                     nativeBodyOffset=0x19C9A8, nativeEntryOffset=0x166BBC, callerOffsets=dict(F4=0x5C0CC),
                     f4DispatchInstruction=0xD63F0120, nativeInstruction=0x6DB923E9)
         G.D.save_new(self.backend.bundle / R.OWNER_COMPLETE_MAP, site)
+        self.backend.owner_complete_site = site
         body = dict(processUniqueID=1, stopID=3, threadID=42, breakpointID=2, locationID=1,
                     hardwareBreakpoint=True, instruction=site['nativeInstruction'], bodyImageUUID='native',
                     bodyOffset=site['nativeBodyOffset'], callerImageUUID='app', callerOffset=site['callerOffsets']['F4'],
@@ -207,14 +327,15 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
                         offset=site['callerOffsets']['F4'] - 4, destinationImageUUID='native',
                         destinationOffset=site['nativeEntryOffset'])
         def advance(_deadline):
-            if self.gate.native_disable_count:
+            if self.gate.native_disable_pending:
                 return
-            release = G.D.CLOCK.load_private(self.directory / 'initial-owner-complete-authorized.json')
+            release = G.D.CLOCK.load_private(self.directory / (name + '-authorized.json'))
             self.tick()
-            G.D.save_new(self.directory / 'initial-owner-complete-released.json',
+            G.D.save_new(self.directory / (name + '-released.json'),
                 dict(authorization=release, consumedAtNanoseconds=self.time, deadlineNanoseconds=11 * G.D.NS))
-            G.D.save_new(self.directory / 'initial-consumed.json', self.time)
-            self.gate.native_disable_count = 1
+            G.D.save_new(self.directory / ('wake-consumed.json' if wake else 'initial-consumed.json'), self.time)
+            self.gate.native_disable_count += 1
+            self.gate.native_events.append(dict(stage='disableStarted', role='controller', continuousNs=self.time))
             self.gate.native_disable_pending = True
 
         visits = 0
@@ -227,8 +348,8 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
             self.assertEqual(checked, body)
             self.assertFalse(self.injected)
             self.assertTrue((self.directory / 'stopped').is_file())
-            fault = G.D.CLOCK.load_private(self.directory / 'f4-owner-termination.json')
-            self.assertEqual(fault['stopSHA256'], G.D.digest(self.directory / 'f4-stop-evidence.json'))
+            fault = G.D.CLOCK.load_private(self.directory / f'{prefix}-owner-termination.json')
+            self.assertEqual(fault['stopSHA256'], G.D.digest(self.directory / f'{prefix}-stop-evidence.json'))
             if late_dispatch:
                 self.time = 11 * G.D.NS
             authorize()
@@ -236,10 +357,10 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
             self.injected = True
             self.record_path.write_text(json.dumps(self.restored))
             if not missing_exit:
-                G.D.save_new(self.directory / 'f4-owner-exit.json',
+                G.D.save_new(self.directory / f'{prefix}-owner-exit.json',
                     dict(authorization=fault, exitObservedAtNanoseconds=self.time))
             self.gate.native_events.extend(dict(stage=stage, role=role, continuousNs=self.time) for stage, role in (
-                ('initialOwnerCompleteFaultExitObserved', 'controller'), ('restorationStarted', 'helper'),
+                ('wakeOwnerCompleteFaultExitObserved' if wake else 'initialOwnerCompleteFaultExitObserved', 'controller'), ('restorationStarted', 'helper'),
                 ('restorationVerified', 'helper')))
 
         debugserver = Path('/fixture/debugserver')
@@ -249,9 +370,9 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
             return nullcontext()
 
         self.gate.observe_traced_owner = observe_trace
-        self.backend.initial_owner_debugger = SimpleNamespace(debugserver=debugserver, observe_owner=lambda *_args: nullcontext(
+        self.backend.initial_owner_debugger = SimpleNamespace(debugserver=debugserver, observe_owner=Mock(return_value=nullcontext(
             SimpleNamespace(continue_to_stop=advance, enter_call=lambda: dispatch, inspect_body=inspect,
-                            terminate=terminate)))
+                            terminate=terminate))))
 
         def sample():
             self.tick()
@@ -259,7 +380,7 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
         with patch.object(G, 'process_has_exited', side_effect=lambda _role: self.injected), \
              patch.object(G.D.CLOCK, 'native_bounds', side_effect=lambda bounds: bounds), \
              patch.object(G.D.CLOCK, 'native_sample', side_effect=sample):
-            return self.backend.initial_owner_complete_fault()
+            return self.backend.owner_complete_fault(confirmed)
 
     def run_wake_restoration_fault(self, *, stage='enableCompleteStarted', expire=False):
         self.quit_prefix = 'f1'
@@ -268,9 +389,12 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
         self.gate.wake_restoration_owner_loss = True
         self.gate.dispatched_controls = {'start', 'restore', 'confirm-user', 'stop'}
         self.gate.request_event_start = 0
-        self.gate.control_application = lambda _action: dict(
+        ready = dict(
             wakeRestorationOwnerFaultQuitReady=True, sessionState={'quitFailed': {}}, actions=['retry-recovery'],
             selectedMode='externalOnly', stateMode='externalOnly', requiresExplicitActivation=False)
+        statuses = iter((dict(ready, wakeRestorationOwnerFaultQuitReady=False,
+                              sessionState={'restoringAndQuitting': {}}, actions=[]), ready))
+        self.gate.control_application = lambda _action: next(statuses)
         for role, parent in zip(G.ROLES, (40, 41, 42)):
             self.gate.roles[role].update(uid=os.getuid(), executable='/fixture/Extilume', parentPID=parent)
         self.gate.binaries = {'owner': {'sha256': 'a' * 64}}
@@ -321,7 +445,7 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
         with patch.object(G, 'process_has_exited', side_effect=lambda _role: self.injected), \
              patch.object(G.D.CLOCK, 'native_bounds', side_effect=lambda bounds: bounds), \
              patch.object(G.D.CLOCK, 'native_sample', side_effect=sample):
-            return self.backend.wake_restoration_fault(original, site, self.record_path, observer, attachment)
+            return self.backend.wake_restoration_fault(original, site, self.record_path, observer, attachment, sample())
 
     def test_wake_restoration_fault_binds_real_stop_evidence_and_read_only_exit(self):
         self.assertTrue(self.run_wake_restoration_fault())
@@ -341,6 +465,45 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
             self.run_wake_restoration_fault(expire=True)
         self.assertFalse(self.injected)
         self.assertEqual(self.quit_actions, [])
+
+    def test_wake_complete_uses_second_disable_and_only_one_verified_quit(self):
+        self.assertTrue(self.run_complete_fault(wake=True))
+        self.assertTrue(self.backend.report['f2ExitVerified'])
+        self.assertLessEqual(self.backend.report['softwareReadbackUpperNs'], self.backend.report['confirmedReadbackUpperNs'])
+        self.assertTrue(self.backend.report['faultPhysicalEndpointVerified'])
+        self.assertEqual(self.quit_actions, [R.WAKE_OWNER_EXIT_ACTION])
+        evidence = G.D.CLOCK.load_private(self.directory / 'f2-stop-evidence.json')
+        site = G.D.CLOCK.load_private(self.backend.bundle / R.OWNER_COMPLETE_MAP)
+        self.assertEqual(G.owner_native_stop(evidence, site)['branch'], 'F2')
+        for key, value in (('generation', 2), ('session', str(uuid.uuid4())), ('layoutPending', True)):
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                G.owner_native_stop(dict(evidence, recordBeforeSleep=dict(evidence['recordBeforeSleep'], **{key: value})), site)
+        with self.assertRaises(RuntimeError):
+            G.owner_native_stop(dict(evidence, branch='F4'), site)
+
+    def test_wake_complete_stale_wake_stops_before_release(self):
+        with self.assertRaisesRegex(RuntimeError, 'wake-owner-preparation-unbound'):
+            self.run_complete_fault(wake=True, stale=True)
+        self.assertFalse((self.directory / 'wake-owner-complete-authorized.json').exists())
+        self.assertFalse(self.injected)
+
+    def test_wake_complete_unsafe_wait_stops_before_second_disable(self):
+        with self.assertRaisesRegex(RuntimeError, 'application-actions-unbound'):
+            self.run_complete_fault(wake=True, unsafe_actions=True)
+        self.assertFalse((self.directory / 'wake-owner-complete-authorized.json').exists())
+        self.assertFalse(self.injected)
+
+    def test_wake_complete_changed_stop_cannot_terminate_owner(self):
+        with self.assertRaisesRegex(RuntimeError, 'owner-stop-position-unbound'):
+            self.run_complete_fault(wake=True, change_stop=True)
+        self.assertFalse((self.directory / 'f2-owner-termination.json').exists())
+        self.assertFalse(self.injected)
+
+    def test_wake_complete_without_exit_receipt_does_not_clear(self):
+        with self.assertRaises(FileNotFoundError):
+            self.run_complete_fault(wake=True, missing_exit=True)
+        self.assertTrue(self.record_path.exists())
+        self.assertFalse(self.quit_actions)
 
     def test_complete_fault_and_quit_bind_both_stops_single_permit_and_app_exit(self):
         self.assertTrue(self.run_complete_fault())
@@ -369,6 +532,27 @@ class InitialOwnerFaultCollectionTests(unittest.TestCase):
         self.assertTrue((self.directory / 'f4-owner-termination.json').exists())
         self.assertNotIn('faultHandoffRequired', self.backend.report)
 
+    def test_expired_preparation_does_not_even_suspend_owner(self):
+        def late_read(_phase):
+            self.time += 10 * G.D.NS
+            return [self.backend.field['expectedC']] * 2, {}
+        self.backend.read_C = late_read
+        with self.assertRaisesRegex(RuntimeError, 'owner-complete-preparation-expired'):
+            self.run_complete_fault(wake=True)
+        self.backend.initial_owner_debugger.observe_owner.assert_not_called()
+        self.assertFalse(self.injected)
+        self.assertFalse((self.directory / 'wake-owner-complete-authorized.json').exists())
+
+    def test_missing_or_stale_first_restriction_is_not_app_evidence(self):
+        first = dict(sessionState={'recoveryIncomplete': {}}, actions=['retry-recovery'],
+                     appliedCheckmark=False, selectedMode='externalOnly', stateMode='externalOnly',
+                     requiresExplicitActivation=False, continuousNs=self.time)
+        for state in (None, dict(first, continuousNs=self.time - 1), dict(first, continuousNs=self.time + 1),
+                      dict(first, actions=['quit']), dict(first, appliedCheckmark=True)):
+            self.backend.record_fault_permissions(dict(firstBlockedState=state), self.time)
+            self.assertFalse(self.backend.report['firstFaultPermissionsVerified'])
+        self.assertEqual(self.backend.journal, [])
+
 
 class InitialOwnerVisualProtocolTests(unittest.TestCase):
     def setUp(self):
@@ -380,6 +564,7 @@ class InitialOwnerVisualProtocolTests(unittest.TestCase):
         self.backend = R.BatchMac.__new__(R.BatchMac)
         self.backend.initial_owner_visual_process = SimpleNamespace(stdout=self.events, poll=lambda: None)
         self.backend.initial_owner_visual_buffer = b''
+        self.backend.report = {}
         self.backend.tick = lambda: None
         self.backend.now = lambda: (20, 20)
         self.backend.journal = []
@@ -401,16 +586,115 @@ class InitialOwnerVisualProtocolTests(unittest.TestCase):
             self.backend.confirm_initial_owner_visual(30)
 
     def test_only_matching_fresh_confirmation_is_accepted(self):
+        reader, writer = os.pipe()
+        self.backend.initial_owner_visual_process.stdin = os.fdopen(writer, 'wb')
+        self.backend.now = lambda: (20 + len(self.backend.journal), 20 + len(self.backend.journal))
+        self.emit(event='presented', continuousNs=20)
+        self.emit(event='confirmed', continuousNs=21)
+        with os.fdopen(reader, 'rb') as command:
+            self.assertEqual(self.backend.confirm_initial_owner_visual(30)['continuousNs'], 21)
+            self.assertEqual(command.read(), b'readback-ready 30\n')
+        self.assertEqual(self.backend.report, dict(confirmationPresentedAtNs=20, confirmationOutcome='confirmed'))
+        self.assertEqual(self.backend.journal[-1]['event'], 'initial-owner-confirmation-window-presented')
+
+    def test_bad_json_boolean_and_future_timestamps_are_not_presentation_evidence(self):
+        self.sender.write(b'invalid\n')
+        self.emit(event='presented', continuousNs=True)
+        self.emit(event='presented', continuousNs=21)
+        for _ in range(3):
+            with self.assertRaisesRegex(RuntimeError, 'initial-owner-visual-event-invalid'):
+                self.backend.read_initial_owner_visual(30)
+
+    def test_confirmation_without_window_presentation_is_rejected(self):
         self.backend.initial_owner_visual_process.stdin = io.BytesIO()
+        self.backend.report['confirmationPresentedAtNs'] = 19
         self.emit(event='confirmed', continuousNs=20)
-        self.assertEqual(self.backend.confirm_initial_owner_visual(30)['continuousNs'], 20)
+        with self.assertRaisesRegex(RuntimeError, 'initial-owner-visual-order-invalid'):
+            self.backend.confirm_initial_owner_visual(30)
+
+    def test_click_must_be_later_than_presentation(self):
+        self.backend.initial_owner_visual_process.stdin = io.BytesIO()
+        self.emit(event='presented', continuousNs=20)
+        self.emit(event='confirmed', continuousNs=20)
+        with self.assertRaisesRegex(RuntimeError, 'initial-owner-visual-order-invalid'):
+            self.backend.confirm_initial_owner_visual(30)
+
+    def test_repeated_presentation_cannot_unlock_a_second_window(self):
+        self.backend.initial_owner_visual_process.stdin = io.BytesIO()
+        for _ in range(2):
+            self.emit(event='presented', continuousNs=20)
+        with self.assertRaisesRegex(RuntimeError, 'initial-owner-visual-order-invalid'):
+            self.backend.confirm_initial_owner_visual(30)
+
+    def test_unseen_window_and_unanswered_prompt_are_distinct_and_neither_passes(self):
+        for presented in (False, True):
+            self.backend.initial_owner_visual_process.stdin = io.BytesIO()
+            self.backend.initial_owner_visual_process.poll = lambda: 1
+            events = ([dict(event='presented', continuousNs=20)] if presented else []) + [None]
+            with patch.object(self.backend, 'read_initial_owner_visual', side_effect=events) as read:
+                self.assertIsNone(self.backend.confirm_initial_owner_visual(30))
+                self.assertEqual([args[0] for args, kw in read.call_args_list], [30] * len(events))
+            self.assertEqual(self.backend.report['confirmationOutcome'],
+                             'no-answer' if presented else 'presentation-unverified')
+
+    def test_early_cancel_does_not_need_a_visible_window_or_create_a_confirmation(self):
+        self.backend.initial_owner_visual_process.stdin = io.BytesIO()
+        self.emit(event='cancelled', continuousNs=20)
+        self.assertEqual(self.backend.confirm_initial_owner_visual(30)['event'], 'cancelled')
+        self.assertEqual(self.backend.report, dict(confirmationOutcome='cancelled'))
 
     def test_deadline_does_not_accept_a_buffered_confirmation(self):
         self.emit(event='confirmed', continuousNs=20)
+        self.backend.tick = lambda: self.fail('an expired helper deadline must not be polled')
         self.assertIsNone(self.backend.read_initial_owner_visual(20))
+
+    def test_helper_deadline_during_poll_retains_presentation_without_a_click(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backend = self.backend
+            backend.bundle = Path(directory)
+            backend.initial_owner_visual_process.stdin = io.BytesIO()
+            self.emit(event='presented', continuousNs=20)
+            def tick():
+                if 'confirmationPresentedAtNs' in backend.report:
+                    raise RuntimeError('helper-loss-deadline')
+            backend.tick = tick
+            with self.assertRaisesRegex(RuntimeError, 'helper-loss-deadline'):
+                backend.confirm_fault_restoration('helper-loss', [10, 11, 10, 11], 30)
+            self.assertEqual(backend.report['confirmationOutcome'], 'no-answer')
+            self.assertFalse(backend.report['faultPhysicalEndpointVerified'])
+            self.assertIsNone(G.D.CLOCK.load_private(backend.bundle / 'helper-loss-clock.json')['confirmation'])
 
 
 class PhysicalUnplugCollectionTests(unittest.TestCase):
+    def test_f5_can_also_capture_prior_information_in_the_same_observer_epoch(self):
+        base = dict(role='controller', clock='mach_continuous_time/ns')
+        marker = dict(base, stage='firstConnectionInvalidation', continuousNs=125, invalidationSource='io-negative')
+        info = dict(base, type='connection-observation', observerStartedAtNanoseconds=45, continuousNs=80,
+                    event='interest', candidateOrdinal=1, registryScope='other',
+                    candidate=dict(role='registeredExternal', service='DCPAVServiceProxy'),
+                    disposition='informational', invalidated=False, messageClassification='protectionChanged',
+                    messageType=0xe0115006, messageArgument='one')
+        negative = dict(info, continuousNs=126, disposition='revoked', invalidated=True, event='terminated')
+        cause = dict(base, type='connection-invalidation', source='io-negative', observedAtNanoseconds=126,
+                     recoveryStartedAtNanoseconds=125, connection=negative)
+        endpoint = dict(faultEarliestNs=100, restorationVerifiedByNs=190)
+        def qualifies(value, loss=cause, first=marker):
+            return G.unplug_information_before_negative([value, loss], [first], 20, endpoint)
+        self.assertTrue(qualifies(info))
+        for key, value in [('observerStartedAtNanoseconds', 44), ('role', 'helper'), ('candidateOrdinal', 2),
+                           ('messageArgument', 'other'), ('continuousNs', 101), ('messageType', 0xe0115001),
+                           ('disposition', 'unchanged'), ('invalidated', True)]:
+            with self.subTest(key=key):
+                self.assertFalse(qualifies(dict(info, **{key: value})))
+        self.assertFalse(qualifies(info, dict(cause, recoveryStartedAtNanoseconds=98), dict(marker, continuousNs=98)))
+        self.assertFalse(qualifies(info, dict(cause, connection=dict(negative, invalidated=False))))
+        display = dict(base, type='display-connection-observation', continuousNs=126, observerStartedAtNanoseconds=45,
+                       flags=16, scope='other', invalidationReason='cg-remove')
+        loss = dict(cause, source='cg-remove', display=display)
+        del loss['connection']
+        self.assertTrue(qualifies(info, loss, dict(marker, invalidationSource='cg-remove')))
+        self.assertFalse(qualifies(info, loss, marker))
+
     def setUp(self):
         fixture = G.D.load_tool('test_recovery_batch_gate').PhysicalUnplugEndpointTests()
         fixture.setUp()
@@ -427,7 +711,9 @@ class PhysicalUnplugCollectionTests(unittest.TestCase):
         self.backend.report = {}
         self.backend.gate = SimpleNamespace(native_events=[dict(
             stage='firstConnectionInvalidation', role='controller', continuousNs=103 * G.D.NS)])
-        self.backend.fault_status = lambda: dict(sessionState={'recoveryIncomplete': {}}, actions=['retry-recovery'])
+        self.blocked = dict(sessionState={'recoveryIncomplete': {}}, actions=['retry-recovery'],
+                            selectedMode='externalOnly', stateMode='externalOnly', requiresExplicitActivation=False)
+        self.backend.fault_status = lambda: self.blocked
         self.backend.read_C = lambda phase: self.assertEqual(phase, 'f5-reconnected')
         self.backend.unplug_readback = lambda *_args, **_kwargs: self.readbacks.pop(0)
         self.readbacks = self.evidence['observations'][1:]
@@ -522,7 +808,8 @@ emit(dict(type='manual-connection-session', event='completed'))
         self.backend.check_records = lambda: None
         ready = []
         self.backend.wait = lambda: ready.append(True)
-        self.backend.fault_status = lambda: dict(physicalUnplugQuitReady=bool(ready))
+        self.backend.fault_status = lambda: dict(self.blocked, physicalUnplugQuitReady=bool(ready))
+        self.backend.initial_owner_quit_worker = None
         self.backend.journal = SimpleNamespace(append=lambda _: None)
         self.backend.read_C = lambda _: ([expected_C, expected_C], dict(proof=True))
         stream = SimpleNamespace(eof=False)
@@ -544,6 +831,11 @@ emit(dict(type='manual-connection-session', event='completed'))
             stream.eof = True
         self.backend.handoff_app_control = control
         with patch.object(G, 'process_has_exited', side_effect=lambda binding: binding['pid'] != 10):
+            with patch.object(self.backend, 'fault_status', return_value=dict(
+                    self.blocked, physicalUnplugQuitReady=True, actions=['apply-externalOnly'])):
+                with self.assertRaisesRegex(RuntimeError, 'unplug-reconnected-application-not-blocked'):
+                    self.backend.finish_physical_unplug(record_path, original, expected_C, hardware)
+            self.assertFalse((native / 'f5-quit-request.json').exists())
             with self.assertRaisesRegex(RuntimeError, 'unplug-restored-record-unbound'):
                 self.backend.finish_physical_unplug(record_path, dict(original, generation=2), expected_C, hardware)
             self.assertEqual(actions, [])
@@ -600,7 +892,7 @@ class HelperExitHandoffTests(unittest.TestCase):
             state = self.initial_status
             actions = ['retry-recovery'] if state == 'recoveryIncomplete' else ['retry', 'quit']
             return dict(result='status', sessionState={state: {}}, actions=actions,
-                        selectedMode='externalOnly', stateMode='externalOnly', requiresExplicitActivation=True)
+                        selectedMode='externalOnly', stateMode='externalOnly', requiresExplicitActivation=False)
         if action == R.HELPER_EXIT_ACTION:
             self.exited = True
             self.stream.eof = True
@@ -617,6 +909,7 @@ class HelperExitHandoffTests(unittest.TestCase):
     def test_completed_handoff_only_quits_once_and_checks_c(self):
         self.run_exit()
         self.assertTrue(self.report['completed'])
+        self.assertTrue(R.recovery_is_blocked(self.report['applicationBeforeQuit'], 'recoveryIncomplete'))
         self.assertEqual(self.actions, ['status', R.HELPER_EXIT_ACTION])
         self.assertGreaterEqual(sum(item[0] == 'C' for item in self.checks), 2)
         self.assertIn(('records', None), self.checks)
@@ -654,6 +947,17 @@ class HelperExitHandoffTests(unittest.TestCase):
             self.run_exit()
         self.assertEqual(self.actions, ['status'])
         self.assertFalse(self.report.get('completed', False))
+
+    def test_wrong_mode_or_standby_cannot_authorize_quit_even_with_retry_only(self):
+        blocked = self.control('status')
+        for changed in (dict(stateMode='externalPrimary'), dict(selectedMode='externalPrimary'),
+                        dict(requiresExplicitActivation=True), dict(requiresExplicitActivation=None)):
+            with self.subTest(changed=changed), patch.object(
+                    self.backend, 'handoff_app_control', return_value=dict(blocked, **changed)) as control:
+                with self.assertRaisesRegex(RuntimeError, 'helper-exit-unexpected-initial-status'):
+                    self.run_exit()
+                control.assert_called_once_with('status')
+                self.assertFalse(self.report.get('normalQuitRequested', False))
 
     def test_pipe_error_or_event_before_quit_blocks_dispatch(self):
         for events, error in (([], 'lifecycle-reader-failed'), ([dict(stage='disableStarted')], None)):
@@ -698,7 +1002,7 @@ class HelperCloseoutTests(unittest.TestCase):
             candidate=self.candidate, budgetDirectory=str(self.bundle / 'budget'), files=files))
         G.D.save_new(self.bundle / 'result.json', dict(scope=R.STABLE_HELPER_LOSS_SCOPE, faultObservationVerified=True,
             faultSoftwareRestorationVerified=True, faultPhysicalEndpointVerified=True, nativeDisableObserved=1,
-            observerCleanupComplete=True, passed=False))
+            confirmationOutcome='confirmed', observerCleanupComplete=True, passed=False))
         G.D.save_new(native / 'helper-fault-owner-restoration.json', dict(proof=True))
         self.app = dict(pid=51, startSeconds=100, startMicroseconds=2)
         self.native = native
@@ -730,6 +1034,15 @@ class HelperCloseoutTests(unittest.TestCase):
              patch.object(R.subprocess, 'run', side_effect=native) as run:
             self.assertTrue(R.closeout_helper_record(self.bundle)['completed'])
         self.assertEqual(run.call_count, 1)
+
+    def test_closeout_rejects_no_answer_even_with_verified_flags(self):
+        path = self.bundle / 'result.json'
+        result = G.D.CLOCK.load_private(path)
+        path.unlink()
+        G.D.save_new(path, dict(result, confirmationOutcome='no-answer'))
+        with self.assertRaisesRegex(RuntimeError, 'helper-closeout-result-unverified'):
+            R.describe_helper_closeout(self.bundle)
+        self.assertTrue(self.record.exists())
 
     def test_closeout_rejects_unapproved_or_changed_binding_before_probe(self):
         template = R.describe_helper_closeout(self.bundle)
@@ -884,13 +1197,15 @@ class BatchEvidenceTests(unittest.TestCase):
         self.pipe.close()
         self.gate.close()
 
-    def emit(self, stages, *, invalidation_source=None):
+    def emit(self, stages, *, invalidation_source=None, role='controller', contexts=None):
         events = []
         for at, stage in stages:
-            event = dict(type='internal-lifecycle', role='controller', clock='mach_continuous_time/ns',
+            event = dict(type='internal-lifecycle', role=role, clock='mach_continuous_time/ns',
                          continuousNs=at, stage=stage, succeeded=True)
             if stage.startswith('disable'):
                 event['operation'] = 'disable'
+            if contexts and stage in contexts:
+                event['sleepContext'] = contexts[stage]
             if stage == 'firstConnectionInvalidation' and invalidation_source is not None:
                 event['invalidationSource'] = invalidation_source
             events.append(event)
@@ -921,6 +1236,61 @@ class BatchEvidenceTests(unittest.TestCase):
         reply = dict(result='status', sessionState={'applied': {}}, selectedMode='externalOnly',
                      stateMode='externalOnly', requiresExplicitActivation=False)
         self.gate.request('sleep', send, lambda: self.gate.verify_sleep(before, after, evidence, reply, 'a'*64))
+
+    def test_reapplication_needs_real_permissions_at_each_native_stage(self):
+        gate = self.gate
+        gate.requested_at, gate.request_event_start, gate.last_time = 175, 0, 1600
+        gate.native_events = [dict(role='controller', stage=stage, continuousNs=at) for at, stage in (
+            (190, 'sleepRequested'), (1415, 'systemHasPoweredOn'), (1420, 'wakeTopologyReady'),
+            (1421, 'pauseVerificationFinished'), (1429, 'wakeReapplicationStarted'),
+            (1430, 'disableStarted'), (1440, 'disableFinished'))]
+        self.assertTrue(gate.verify_wake_states(wake_reply(195, 1425, 1431, 1444)))
+        for times in ((175, 1425, 1431, 1444), (1441, 1442, 1443, 1444), (195, 1425, 1441, 1444),
+                      (195, 1425, 1431, 1438), (195, 1425, 1431), (195, True, 1431, 1444)):
+            with self.subTest(times=times), self.assertRaisesRegex(RuntimeError, 'wake-application-history'):
+                gate.verify_wake_states(wake_reply(*times))
+        reply = wake_reply(195, 1425, 1431, 1444)
+        reply['wakeStates'][2]['actions'].append('apply-externalOnly')
+        with self.assertRaisesRegex(RuntimeError, 'application-actions-unbound'):
+            gate.verify_wake_states(reply)
+
+    def test_wake_owner_exit_only_completes_pending_second_disable_once(self):
+        self.gate.close()
+        gate = self.gate = G.RecoveryBatchGate(self.root, str(uuid.uuid4()), 'a'*64, self.gate.binaries,
+            lambda: self.time, lambda pid: self.processes[pid], normal_wake_readiness=True, wake_owner_complete=True)
+        for role, pid in zip(G.ROLES, self.processes):
+            gate.bind(role, self.processes[pid])
+        self.assertEqual(gate.actions, G.ACTIONS[:-1])
+        for action in gate.actions[:3]:
+            gate.request(action, lambda: True, lambda: True)
+        gate.native_disable_count = 1
+        gate.stream = self.pipe
+        self.time = 175
+        def send():
+            self.time = 1600
+            self.emit([(190, 'sleepRequested'), (1415, 'systemHasPoweredOn'), (1420, 'wakeTopologyReady'),
+                       (1422, 'pauseVerificationFinished')])
+            gate.observe_power(FIX.evidence()['intervals'][0]['powerEvent'], FIX.SESSION)
+            return True
+        def verify():
+            gate.verify_sleep_interval(FIX.capture(100, 100), FIX.capture(1000, 200), FIX.evidence(), 'a'*64)
+            preparation = dict(wakeAtNanoseconds=1415, configurationReadyAtNanoseconds=1421, readyAtNanoseconds=1500)
+            gate.verify_wake_preparation(preparation)
+            self.emit([(1550, 'disableStarted')])
+            gate.tick()
+            gate.verify_wake_preparation(preparation, consumed=1540)
+            gate.complete_fault_at = 1560
+            self.emit([(1570, 'wakeOwnerCompleteFaultExitObserved')])
+            gate.tick()
+            self.processes.clear()
+            return True
+        gate.request('sleep', send, verify)
+        self.assertEqual(gate.confirmed_requests, 4)
+        self.assertFalse(gate.native_disable_pending)
+        self.emit([(1580, 'wakeOwnerCompleteFaultExitObserved')])
+        with self.assertRaisesRegex(RuntimeError, 'unexpected-initial-owner-complete-exit'):
+            gate.tick()
+        self.assertTrue(gate.stopped)
 
     def test_initial_owner_gate_rejects_a_native_display_write(self):
         gate = G.RecoveryBatchGate(self.root, str(uuid.uuid4()), 'a'*64, self.gate.binaries, lambda: self.time,
@@ -1111,17 +1481,22 @@ class BatchEvidenceTests(unittest.TestCase):
     def fixed_round(self, stop_fault=False, mutate_receipt=lambda receipt: None, keep_helper=False, exit_only=False,
                     unattended=False, new_c=False, confirmed_c_exit=False, mismatch=False,
                     first_cancel=False, second_timeout=False, changed_during_final=False, observed_c=False,
-                    helper_loss=False, helper_loss_case=None):
+                    helper_loss=False, helper_loss_case=None, wake_complete=False, applied_owner=None, owner_case=None,
+                    sleep_stop=None, stop_case=None, primary=False, primary_case=None):
+        waiting = sleep_stop == 'wake-wait'
+        paused = dict.fromkeys(G.SLEEP_FLAGS, False) | dict(cycle=0, paused=True)
+        woke = dict(paused, cycle=1, wakeRecoveryRequired=True, resumeAfterWake=waiting, normalWakeReadiness=waiting)
         new_c = new_c or observed_c
-        exit_only = exit_only or helper_loss
+        exit_only = exit_only or helper_loss or applied_owner is not None or primary
         self.pipe.close()
-        if exit_only or new_c:
+        if exit_only or new_c or wake_complete or sleep_stop:
             binaries = self.gate.binaries
             self.gate.close()
             self.gate = G.RecoveryBatchGate(self.root, str(uuid.uuid4()), 'a'*64, binaries,
                 lambda: self.time, lambda pid: self.processes[pid], exit_only=exit_only,
-                confirmed_c_exit=confirmed_c_exit, normal_wake_readiness=new_c and not confirmed_c_exit,
-                stable_helper_loss=helper_loss)
+                confirmed_c_exit=confirmed_c_exit, normal_wake_readiness=bool(new_c or wake_complete or sleep_stop) and not confirmed_c_exit,
+                sleep_stop=sleep_stop, return_to_primary=primary,
+                stable_helper_loss=helper_loss, wake_owner_complete=wake_complete, applied_owner_loss=applied_owner)
         self.gate.roles.clear()
         os.close(self.writer)
         self.writer = None
@@ -1141,6 +1516,33 @@ class BatchEvidenceTests(unittest.TestCase):
             backend.field.update(expectedC=None, scope=R.OBSERVED_C_SLEEP_SCOPE)
         if helper_loss:
             backend.field.update(scope=R.STABLE_HELPER_LOSS_SCOPE, maximumHelperFaults=1)
+            backend.open_initial_owner_visual = lambda: calls.append('armed')
+            def visual_waiting():
+                calls.append('waiting')
+                if helper_loss_case == 'probe-ended':
+                    raise RuntimeError('initial-owner-visual-ended-before-fault')
+            backend.require_initial_owner_visual_waiting = visual_waiting
+            def confirm_helper(deadline):
+                calls.append('confirm-helper')
+                if helper_loss_case == 'replaced-owner-proof':
+                    path = self.gate.native_budget_directory / 'helper-fault-owner-restoration.json'
+                    data = G.D.CLOCK.load_private(path)
+                    path.unlink()
+                    G.D.save_new(path, data)
+                if helper_loss_case == 'invalid-response':
+                    raise RuntimeError('initial-owner-visual-event-invalid')
+                if helper_loss_case == 'no-answer':
+                    return None
+                return dict(event='cancelled' if helper_loss_case == 'cancelled' else 'confirmed', continuousNs=self.time)
+            backend.confirm_initial_owner_visual = confirm_helper
+        if applied_owner:
+            backend.initial_owner_quit_worker = None
+            backend.field.update(scope=R.STABLE_OWNER_SCOPE if applied_owner == 'stable' else R.FIRST_SUCCESS_OWNER_SCOPE,
+                                 maximumAppliedOwnerFaults=1)
+            backend.open_initial_owner_visual = lambda: calls.append('armed')
+            backend.require_initial_owner_visual_waiting = lambda: None
+            backend.confirm_initial_owner_visual = lambda deadline: dict(
+                event='cancelled' if owner_case == 'cancelled' else 'confirmed', continuousNs=self.time)
         backend.safety_deadline = backend.last_scan = backend.helper_loss_started = None
         backend.report = {}
         backend.registered_roles, backend.children = set(), {}
@@ -1151,6 +1553,26 @@ class BatchEvidenceTests(unittest.TestCase):
         calls = []
         self.round_calls = calls
         def wait():
+            if applied_owner and self.gate.complete_fault_at is not None and phase[0] == 'start':
+                directory = self.gate.native_budget_directory
+                self.assertEqual((directory / 'stopped').read_bytes(), b'')
+                grant = G.D.CLOCK.load_private(directory / 'applied-owner-authorized.json')
+                self.assertEqual(grant['preparationSHA256'], G.D.digest(directory / 'applied-owner-ready.json'))
+                calls.append('lose-owner')
+                if owner_case == 'cancel-before-consume':
+                    raise RuntimeError('rescue')
+                self.time += 10
+                decision = dict(authorization=grant, consumedAtNanoseconds=self.time - 5,
+                                deadlineNanoseconds=grant['requestedAtNanoseconds'] + 10 * G.D.NS)
+                G.D.save_new(directory / 'applied-owner-decision.json', decision)
+                G.D.save_new(directory / 'applied-owner-exit.json',
+                             dict(decision, exitObservedAtNanoseconds=self.time - 4 + int(owner_case == 'wrong-exit')))
+                del self.processes[11], self.processes[12]
+                phase[0] = 'lost'
+                record_path.write_text(json.dumps(dict(owned, phase='restored', layoutPending=False,
+                    independentGuardVerified=owner_case != 'unverified', internalDisplay=dict(owned['internalDisplay'], pending=False))))
+                self.emit([(self.time - 4, 'appliedOwnerFaultExitObserved')])
+                self.emit([(self.time - 3, 'restorationStarted'), (self.time - 1, 'restorationVerified')], role='helper')
             if backend.safety_deadline is not None and (
                 keep_helper or (helper_loss_case == 'missing-kernel-exit' and 12 not in self.processes)
             ):
@@ -1160,16 +1582,22 @@ class BatchEvidenceTests(unittest.TestCase):
         backend.wait = wait
         backend.preflight = lambda: calls.append('sleep-preflight')
         current = [snapshot]
-        backend.witness = lambda flag, request=None: (
-            current[0] if not helper_loss else active_only if request is None else disabled_internal)
+        def witness(flag, request=None):
+            if primary and phase[0] == 'primary':
+                return translated if request is None else internal
+            if helper_loss or applied_owner or primary:
+                return active_only if request is None else disabled_internal
+            return current[0]
+        backend.witness = witness
         def visual(message, normal_button=None, *, checkpoint=None):
             if normal_button is None:
                 calls.append('visual')
-                if checkpoint == 'after-helper-loss' and helper_loss_case == 'replaced-owner-proof':
-                    path = self.gate.native_budget_directory / 'helper-fault-owner-restoration.json'
-                    data = G.D.CLOCK.load_private(path)
-                    path.unlink()
-                    G.D.save_new(path, data)
+                if applied_owner and checkpoint == 'stable-active':
+                    self.time += 3
+                    return dict(answer='normal', continuousNs=self.time)
+                if checkpoint == 'external-primary' and primary_case == 'cancel':
+                    self.time += 1
+                    raise RuntimeError('physical-anomaly-or-unconfirmed')
                 return
             self.assertEqual(normal_button, '已调整')
             calls.append('adjustment-dialog')
@@ -1177,8 +1605,15 @@ class BatchEvidenceTests(unittest.TestCase):
                 raise RuntimeError('physical-anomaly-or-unconfirmed')
             current[0] = snapshot if mismatch else adjusted_snapshot()
         backend.visual = visual
-        def read_c(phase, expected=None):
+        def read_c(phase, expected=None, *, external_main=False):
             calls.append(phase)
+            if phase == 'helper-loss-final' and helper_loss_case == 'late-final':
+                self.time = backend.safety_deadline + 1
+            if phase == 'helper-loss-final' and helper_loss_case == 'expired-during-read':
+                self.time = backend.safety_deadline
+                backend.tick()
+            if external_main:
+                return R.BatchMac.read_C(backend, phase, expected, external_main=True)
             target = expected if expected is not None else (backend.active_C if new_c else snapshot)
             G.D.require(G.D.signature(current[0]) == G.D.signature(target), 'c-or-mode-mismatch')
             return [current[0], current[0]], internal
@@ -1196,15 +1631,38 @@ class BatchEvidenceTests(unittest.TestCase):
             command = args[2]
             calls.append(command)
             if command == 'status':
-                status = {'standby': 'waiting', 'start': 'applied', 'lost': 'recoveryIncomplete'}.get(
+                if phase[0] == 'primary':
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(dict(result='status', sessionState={'applied': {}},
+                        selectedMode='externalPrimary', stateMode='externalPrimary', requiresExplicitActivation=False,
+                        actions=['apply-externalOnly', 'apply-externalPrimary', 'quit'])).encode())
+                status = {'standby': 'waiting', 'start': 'applied', 'lost': 'recoveryIncomplete', 'waiting': 'wakeRecovery'}.get(
                     phase[0], 'manualConfiguration')
+                actions = ['quit'] if phase[0] == 'waiting' else ['apply-externalOnly', 'quit']
+                if primary or (stop_case == 'unsafe-actions' and phase[0] == 'waiting'):
+                    actions.append('apply-externalPrimary')
+                if status == 'applied':
+                    actions.append('restore-for-configuration')
+                    if helper_loss_case == 'changed-before-fault' and 'visual' in calls:
+                        actions.append('apply-externalPrimary')
+                if status == 'manualConfiguration':
+                    actions.extend(('confirm-configuration', 'retry'))
+                history = None
+                if sleep_stop and self.gate.wake is not None:
+                    history = (wake_reply(191) if waiting else wake_reply(191, 1425))['wakeStates']
+                    if stop_case == 'wrong-checkmark':
+                        history[0]['appliedCheckmark'] = True
+                blocked = dict(sessionState={'recoveryIncomplete': {}}, actions=['retry-recovery'],
+                    appliedCheckmark=False, selectedMode='externalOnly', stateMode='externalOnly',
+                    requiresExplicitActivation=False, continuousNs=self.time) if phase[0] == 'lost' else None
                 return SimpleNamespace(returncode=0, stdout=json.dumps(dict(result='status', sessionState={status: {}},
                     selectedMode='externalOnly', stateMode='externalOnly', requiresExplicitActivation=phase[0]=='standby',
+                    wakeStates=history, firstBlockedState=blocked,
+                    initialOwnerFaultQuitReady=bool(applied_owner and phase[0]=='lost'),
                     actions=(['apply-externalOnly'] if helper_loss_case == 'unsafe-status' else ['retry-recovery'])
-                    if phase[0] == 'lost' else [])).encode())
+                    if phase[0] == 'lost' else actions)).encode())
             if command == 'apply-externalOnly':
                 phase[0] = 'start'
-                if helper_loss:
+                if helper_loss or applied_owner or primary:
                     record_path.parent.mkdir(mode=0o700)
                     G.D.save_new(record_path, owned)
                 for role, pid in (('owner', 11), ('helper', 12)):
@@ -1214,17 +1672,59 @@ class BatchEvidenceTests(unittest.TestCase):
                     backend.registered_roles.add(role)
                 self.time = 21
                 self.emit([(20, 'disableStarted'), (21, 'disableFinished')])
+                if applied_owner:
+                    directory = self.gate.native_budget_directory
+                    identities = {role: {key: info[key] for key in ('pid', 'startSeconds', 'startMicroseconds')}
+                                  for role, info in self.gate.roles.items()}
+                    if owner_case == 'wrong-helper':
+                        identities['helper']['startSeconds'] += 1
+                    G.D.save_new(directory / 'initial-consumed.json', 19)
+                    G.D.save_new(directory / 'applied-owner-ready.json', dict(identities, owned=owned,
+                                 phase=applied_owner, readyAtNanoseconds=21))
+            elif command == 'apply-externalPrimary':
+                inner = snapshot['displays'][0]
+                directory = self.gate.native_budget_directory
+                self.assertTrue(G.D.CLOCK.load_private(directory / 'policy.json')['returnToPrimary'])
+                request = G.D.CLOCK.load_private(directory / 'primary-authorized.json')
+                phase[0] = 'primary'
+                self.time += 10
+                del self.processes[11], self.processes[12]
+                record_path.unlink()
+                if primary_case != 'missing-consumption':
+                    G.D.save_new(directory / 'primary-consumed.json', request)
+                receipt = dict(version=1, app=request['app'], verifiedAtNanoseconds=self.time,
+                    expectation=dict(session=owned['session'], generation=1, baseline=owned['baseline'],
+                        internalIdentity=inner['identityUUID'], numericIDHint=inner['id'], hardware=hardware),
+                    record=dict(owned, layoutPending=False, phase='restored', independentGuardVerified=True,
+                                internalDisplay=dict(owned['internalDisplay'], pending=False)))
+                mutate_receipt(receipt)
+                G.D.save_new(directory / 'restoration.json', receipt)
+                baseline, target = G.primary_layouts(snapshot)
+                G.D.save_new(primary_path, dict(version=2, session=str(uuid.uuid4()), generation=1, phase='owned',
+                            layoutPending=True, sourceUnresolved=False, baseline=baseline, applied=target))
             elif command == 'restore-for-configuration':
                 phase[0] = 'restore'
                 self.time = 33
-                self.emit(list(zip(range(30, 34), ('restorationStarted', 'restorationVerified',
-                                                 'pauseVerificationStarted', 'pauseVerificationFinished'))))
+                stages = list(zip(range(30, 34), ('restorationStarted', 'restorationVerified',
+                                                 'pauseVerificationStarted', 'pauseVerificationFinished')))
+                if sleep_stop:
+                    stages.insert(0, (29, 'manualPauseRequested'))
+                self.emit(stages, contexts={'manualPauseRequested': dict(paused, paused=False),
+                                            'pauseVerificationFinished': paused} if sleep_stop else None)
+                if wake_complete or sleep_stop:
+                    record_path.parent.mkdir(mode=0o700)
+                    inner, external = current[0]['displays']
+                    translated = dict(main=external['identityUUID'], origins=[
+                        inner['identityUUID'], dict(x=-external['originX'], y=-external['originY']),
+                        external['identityUUID'], dict(x=0, y=0)])
+                    G.D.save_new(record_path, dict(owned, version=3, layoutPending=False,
+                        internalDisplay=dict(owned['internalDisplay'], pending=False), preDisableLayout=translated))
             elif command == 'confirm-configuration':
                 phase[0] = 'confirm-user'
                 self.time = 41
                 self.emit([(40, 'configurationConfirmationStarted'), (41, 'configurationConfirmationFinished')])
-            elif command == 'quit':
-                self.time = 1601
+            elif command in ('quit', R.INITIAL_OWNER_EXIT_ACTION):
+                self.time = max(self.time + 1, 1601)
                 if new_c and self.gate.confirmed_requests < 3:
                     current[0] = snapshot
                 inner, external = current[0]['displays']
@@ -1235,11 +1735,37 @@ class BatchEvidenceTests(unittest.TestCase):
                 record = dict(session=expectation['session'], generation=3, baseline=layout, phase='restored',
                     layoutPending=False, sourceUnresolved=False, independentGuardVerified=True,
                     internalDisplay=dict(identity=inner['identityUUID'], baseline=True, pending=False, hardwareIdentity=hardware))
+                if sleep_stop:
+                    self.time = 1610
+                    events = [(1604, 'stopRequested')]
+                    if waiting and stop_case != 'late':
+                        events.insert(0, (1603, 'stopWhileWakeWaiting'))
+                    self.emit(events, contexts={'stopWhileWakeWaiting': woke,
+                        'stopRequested': dict(paused, cycle=1, stopRequested=True)})
+                    for item in (record, expectation):
+                        item.update(session=owned['session'], generation=1)
+                    record_path.unlink()
+                if command == R.INITIAL_OWNER_EXIT_ACTION:
+                    directory = self.gate.native_budget_directory
+                    request = G.D.CLOCK.load_private(directory / 'applied-owner-quit-request.json')
+                    G.D.save_new(directory / 'applied-owner-quit-consumed.json', request)
+                    record = G.D.CLOCK.load_private(record_path)
+                    expectation.update(session=record['session'], generation=record['generation'])
+                    record_path.unlink()
+                elif command == 'quit' and record_path.exists() and helper_loss_case != 'prefix-residual':
+                    record_path.unlink()
                 receipt = dict(version=1,
                     app={key: self.processes[10][key] for key in ('pid', 'startSeconds', 'startMicroseconds')},
                     verifiedAtNanoseconds=self.time, expectation=expectation, record=record)
-                mutate_receipt(receipt)
-                G.D.save_new(self.gate.native_budget_directory / 'restoration.json', receipt)
+                if primary and phase[0] == 'primary':
+                    layout = G.D.CLOCK.load_private(primary_path)
+                    layout.update(phase='restored', layoutPending=False)
+                    if primary_case == 'other-session':
+                        layout['session'] = str(uuid.uuid4())
+                    primary_path.write_text(json.dumps(layout))
+                else:
+                    mutate_receipt(receipt)
+                    G.D.save_new(self.gate.native_budget_directory / 'restoration.json', receipt)
                 if stop_fault:
                     self.emit([(1601, 'firstConnectionInvalidation')], invalidation_source='protection-communication')
                     cause = dict(type='connection-invalidation', clock='mach_continuous_time/ns', role='controller',
@@ -1252,7 +1778,7 @@ class BatchEvidenceTests(unittest.TestCase):
                 os.close(self.writer)
                 self.writer = None
                 self.pipe.thread.join(timeout=1)
-            return SimpleNamespace(returncode=0, stdout=b'{"result":"accepted"}')
+            return SimpleNamespace(returncode=0, stdout=b'{"result":"accepted","stateMode":"externalOnly","selectedMode":"externalOnly"}')
         backend.wait_application = lambda action: self.gate.control_application('status', run)
         def capture(name):
             self.time = 170
@@ -1260,11 +1786,44 @@ class BatchEvidenceTests(unittest.TestCase):
         backend.capture = capture
         def sleep_once():
             self.time = 1600
+            if sleep_stop:
+                directory = self.gate.native_budget_directory
+                self.assertFalse((directory / 'wake-authorized.json').exists())
+                self.assertTrue(G.D.CLOCK.load_private(directory / 'policy.json')['noWakeDisable'])
+                phase[0] = 'waiting' if waiting else 'paused'
+                if stop_case in ('reordered', 'changed'):
+                    rewritten = G.D.CLOCK.load_private(record_path)
+                    for name in ('baseline', 'preDisableLayout'):
+                        pairs = rewritten[name]['origins']
+                        rewritten[name]['origins'] = pairs[2:] + pairs[:2]
+                    if stop_case == 'changed':
+                        rewritten['baseline']['origins'][1]['x'] += 1
+                    record_path.write_text(json.dumps(rewritten))
+                events = [(190, 'sleepRequested'), (194, 'powerAcknowledged'), (1415, 'systemHasPoweredOn')]
+                self.emit(events, role='helper')
+                self.gate.tick()
+                if not waiting:
+                    events.append((1416, 'wakeTopologyWaiting'))
+                    if stop_case != 'missing-ready':
+                        events.append((1419, 'wakeTopologyReady'))
+                events.append((1420, 'wakeTopologyWaiting' if waiting else 'pauseVerificationFinished'))
+                if stop_case == 'reapply':
+                    events.append((1421, 'disableStarted'))
+                if stop_case == 'ready':
+                    events.append((1421, 'wakeTopologyReady'))
+                self.emit(events, contexts={'sleepRequested': dict(woke, sleeping=True, preparingForSleep=True),
+                    'powerAcknowledged': dict(woke, sleeping=True), 'systemHasPoweredOn': woke,
+                    'wakeTopologyWaiting': woke, 'wakeTopologyReady': woke,
+                    'pauseVerificationFinished': dict(paused, cycle=int(stop_case != 'stale'))})
+                self.gate.observe_power(FIX.evidence()['intervals'][0]['powerEvent'], FIX.SESSION)
+                return
             events = ([(190, 'sleepRequested'), (1415, 'systemHasPoweredOn'), (1420, 'wakeTopologyReady'),
                        (1421, 'pauseVerificationFinished')] if new_c else
                       [(190, 'sleepRequested'), (1415, 'systemHasPoweredOn'), (1420, 'restorationStarted'),
                        (1421, 'restorationVerified')])
-            self.emit(events + [(1430, 'disableStarted'), (1440, 'disableFinished')])
+            if wake_complete:
+                events[2:] = [(1420, 'wakeTopologyReady'), (1421, 'pauseVerificationFinished')]
+            self.emit(events if wake_complete else events + [(1430, 'disableStarted'), (1440, 'disableFinished')])
             self.gate.observe_power(FIX.evidence()['intervals'][0]['powerEvent'], FIX.SESSION)
         backend.sleep_once = sleep_once
         backend.sleep_and_verify = lambda before: self.gate.verify_sleep(before, FIX.capture(1000, 200), FIX.evidence(),
@@ -1274,10 +1833,14 @@ class BatchEvidenceTests(unittest.TestCase):
         internal = dict(state={'_0': dict(id=inner['id'], identityUUID=inner['identityUUID'], reportedIdentityUUID=inner['identityUUID'],
                          isBuiltIn=True, isActive=True, isOnline=True, hardwareIdentity=hardware)})
         external = snapshot['displays'][1]
+        primary_path = state / 'recovery-record.json'
+        translated = dict(displays=[
+            dict(inner, isMain=False, originX=-external['originX'] + int(primary_case == 'shifted'),
+                 originY=-external['originY']), dict(external, isMain=True, originX=0, originY=0)])
         active_only = dict(displays=[dict(external, isMain=True, originX=0, originY=0)])
         disabled_internal = copy.deepcopy(internal)
         disabled_internal['state']['_0']['isActive'] = False
-        if helper_loss_case == 'prefix':
+        if helper_loss_case in ('prefix', 'prefix-residual'):
             disabled_internal['state']['_0']['isActive'] = True
         record_path = state / 'internal-session/recovery-record.json'
         owned = dict(session=FIX.SESSION, generation=1, phase='owned',
@@ -1336,9 +1899,12 @@ class BatchEvidenceTests(unittest.TestCase):
                     os.link(staged, published, follow_symlinks=False)
         if helper_loss:
             backend.dispatch_helper_fault = lose_helper
-        backend.exit_and_verify = lambda: self.gate.verify_exit(backend.active_C if new_c else snapshot, hardware,
-                                                               [current[0], current[0]], internal,
-                                                               lambda binding: binding['pid'] not in self.processes)
+        def exit_and_verify():
+            self.gate.verify_exit(backend.active_C if new_c else snapshot, hardware, [current[0], current[0]], internal,
+                                  lambda binding: binding['pid'] not in self.processes)
+            backend.check_exit_records()
+            return True
+        backend.exit_and_verify = exit_and_verify
         control = self.gate.control_application
         def confirm(**kwargs):
             if new_c:
@@ -1366,14 +1932,180 @@ class BatchEvidenceTests(unittest.TestCase):
                 (R.CONFIRMED_C_EXIT_SCOPE if confirmed_c_exit else R.CONFIRMED_C_SLEEP_SCOPE) if new_c else None)
             if helper_loss:
                 scope = R.STABLE_HELPER_LOSS_SCOPE
+            if primary:
+                scope = backend.field['scope'] = R.PRIMARY_RETURN_SCOPE
+            if applied_owner:
+                scope = backend.field['scope']
+                verify = self.gate.verify_restoration
+                self.gate.verify_restoration = lambda *args: verify(*args, has_exited=G.process_has_exited)
+            if wake_complete or sleep_stop:
+                scope = backend.field['scope'] = (R.WAKE_OWNER_COMPLETE_SCOPE if wake_complete else
+                    R.WAITING_STOP_SCOPE if waiting else R.PAUSED_SLEEP_SCOPE)
+                backend.field['probeSHA256'] = 'a'*64
+                backend.capture = lambda name: FIX.capture(1000, 200) if name == 'after' else capture(name)
+                backend.stop_recorder = FIX.evidence
+                backend.sleep_and_verify = lambda before: R.BatchMac.sleep_and_verify(backend, before)
+            if wake_complete:
+                backend.open_initial_owner_visual = lambda: calls.append('armed')
+                def reject_unbound_stop(confirmed):
+                    self.assertEqual(confirmed, G.D.CLOCK.load_private(self.root / 'f2-confirmed.private.json'))
+                    raise RuntimeError('wake-owner-stop-unbound')
+                backend.owner_complete_fault = reject_unbound_stop
             result = R.execute(backend, self.gate, unattended=unattended, scope=scope)
         return result
+
+    def test_manual_pause_crosses_sleep_without_confirm_or_a_second_disable(self):
+        result = self.fixed_round(sleep_stop='manual-pause', stop_case='reordered')
+        self.assertTrue(result['passed'], result)
+        self.assertNotIn('confirm-configuration', self.round_calls)
+        self.assertEqual((result['confirmedRequests'], result['nativeDisableObserved']), (4, 1))
+        self.assertEqual(result['sleepStopVerified']['phase'], 'manual-pause')
+
+    def test_manual_pause_layout_change_stops_before_claiming_success(self):
+        result = self.fixed_round(sleep_stop='manual-pause', stop_case='changed')
+        self.assertEqual(result['stopReason'], 'sleep-stop-record-changed')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_primary_return_uses_original_internal_receipt_then_verifies_layout_closeout(self):
+        result = self.fixed_round(primary=True)
+        self.assertTrue(result['passed'], result)
+        self.assertEqual((result['confirmedRequests'], result['nativeDisableObserved']), (3, 1))
+        self.assertTrue(result['primaryReturnVerified'])
+        self.assertEqual(self.round_calls.count('apply-externalPrimary'), 1)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+        self.assertEqual(self.round_calls.count('sample-helper'), 2)
+        self.assertNotIn('sleep-preflight', self.round_calls)
+
+    def test_primary_missing_consumption_never_retries_a_write(self):
+        result = self.fixed_round(primary=True, primary_case='missing-consumption')
+        self.assertFalse(result['passed'])
+        self.assertEqual(self.round_calls.count('apply-externalPrimary'), 1)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_primary_cancel_verifies_both_restorations_without_erasing_failure(self):
+        result = self.fixed_round(primary=True, primary_case='cancel')
+        self.assertFalse(result['passed'])
+        self.assertTrue(result['safetyHandoff']['recoveryVerified'], result)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_primary_changed_translation_does_not_pass_on_app_status_alone(self):
+        result = self.fixed_round(primary=True, primary_case='shifted')
+        self.assertEqual(result['stopReason'], 'c-or-mode-mismatch')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_primary_exit_rejects_another_layout_session(self):
+        result = self.fixed_round(primary=True, primary_case='other-session')
+        self.assertEqual(result['stopReason'], 'primary-restoration-unbound')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_manual_pause_cannot_finish_with_topology_still_waiting(self):
+        result = self.fixed_round(sleep_stop='manual-pause', stop_case='missing-ready')
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['stopReason'], 'sleep-stop-stage-unbound')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_manual_pause_does_not_credit_a_previous_epoch(self):
+        result = self.fixed_round(sleep_stop='manual-pause', stop_case='stale')
+        self.assertEqual(result['stopReason'], 'manual-pause-not-preserved')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_waiting_stop_requires_stop_at_the_original_wait(self):
+        result = self.fixed_round(sleep_stop='wake-wait')
+        self.assertTrue(result['passed'], result)
+        self.assertEqual(result['sleepStopVerified']['phase'], 'wake-wait')
+        self.assertEqual((result['confirmedRequests'], result['nativeDisableObserved']), (5, 1))
+
+    def test_waiting_observation_alone_cannot_prove_stop_was_in_phase(self):
+        result = self.fixed_round(sleep_stop='wake-wait', stop_case='late')
+        self.assertEqual(result['stopReason'], 'sleep-stop-stage-unbound')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_wake_wait_refuses_unapproved_mode_action_and_quits_once(self):
+        result = self.fixed_round(sleep_stop='wake-wait', stop_case='unsafe-actions')
+        self.assertEqual(result['stopReason'], 'application-actions-unbound')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_manual_pause_rejects_transient_success_checkmark_even_with_correct_final_actions(self):
+        result = self.fixed_round(sleep_stop='manual-pause', stop_case='wrong-checkmark')
+        self.assertEqual(result['stopReason'], 'wake-application-history-unbound')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_wait_already_finished_stops_with_one_safety_exit(self):
+        result = self.fixed_round(sleep_stop='wake-wait', stop_case='ready')
+        self.assertEqual(result['stopReason'], 'wake-stop-stage-missed')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_manual_pause_reapplication_is_over_budget(self):
+        result = self.fixed_round(sleep_stop='manual-pause', stop_case='reapply')
+        self.assertEqual(result['stopReason'], 'native-disable-outside-budget')
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_first_success_owner_loss_closes_real_pipe_with_one_verified_exit(self):
+        result = self.fixed_round(applied_owner='first-success')
+        self.assertTrue(result['passed'], result)
+        self.assertEqual((result['confirmedRequests'], result['nativeDisableObserved']), (2, 1))
+        self.assertTrue(result['appliedOwnerExitVerified'] and result['pipeEOF'])
+        self.assertTrue(result['firstFaultPermissionsVerified'])
+        self.assertEqual(self.round_calls.count('lose-owner'), 1)
+        self.assertEqual(self.round_calls.count(R.INITIAL_OWNER_EXIT_ACTION), 1)
+        self.assertNotIn('quit', self.round_calls)
+        self.assertNotIn('sample-helper', self.round_calls)
+
+    def test_stable_owner_binds_confirmation_and_samples_before_loss(self):
+        result = self.fixed_round(applied_owner='stable')
+        self.assertTrue(result['passed'], result)
+        directory = self.gate.native_budget_directory
+        self.assertEqual(G.D.CLOCK.load_private(directory / 'policy.json')['appliedOwnerLoss'], 'stable')
+        ready = G.D.CLOCK.load_private(directory / 'applied-owner-ready.json')
+        request = G.D.CLOCK.load_private(directory / 'applied-owner-authorized.json')
+        self.assertLess(ready['readyAtNanoseconds'], request['stableConfirmedAtNanoseconds'])
+        self.assertLessEqual(request['stableConfirmedAtNanoseconds'], request['requestedAtNanoseconds'])
+        self.assertTrue((self.root / 'applied-owner-stable.private.json').is_file())
+        self.assertEqual(self.round_calls.count('sample-helper'), 2)
+        self.assertNotIn('sleep-preflight', self.round_calls)
+
+    def test_unbound_applied_helper_cannot_trigger_owner_loss(self):
+        result = self.fixed_round(applied_owner='first-success', owner_case='wrong-helper')
+        self.assertFalse(result['passed'])
+        self.assertNotIn('lose-owner', self.round_calls)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+
+    def test_applied_owner_failure_before_consumption_latches_the_cancel(self):
+        result = self.fixed_round(applied_owner='first-success', owner_case='cancel-before-consume')
+        self.assertTrue(result['unclaimedFaultCancelled'], result)
+        self.assertEqual((self.gate.native_budget_directory / 'applied-owner-decision.json').read_bytes(), b'')
+        self.assertNotIn('quit', self.round_calls)
+
+    def test_wrong_applied_owner_exit_timestamp_cannot_authorize_verified_exit(self):
+        result = self.fixed_round(applied_owner='first-success', owner_case='wrong-exit')
+        self.assertEqual(result.get('stopReason'), 'applied-owner-exit-unbound', result)
+        self.assertFalse(result['unclaimedFaultCancelled'])
+        self.assertNotIn(R.INITIAL_OWNER_EXIT_ACTION, self.round_calls)
+
+    def test_cancelled_endpoint_does_not_discard_verified_cleanup_or_claim_a_pass(self):
+        result = self.fixed_round(applied_owner='first-success', owner_case='cancelled')
+        self.assertFalse(result['passed'])
+        self.assertTrue(result.get('appliedOwnerExitVerified'), result)
+        self.assertTrue(result['safetyHandoff']['userHandoffRequired'])
+        self.assertFalse(result['safetyHandoff']['recoveryVerified'])
+
+    def test_wake_complete_failed_stop_uses_current_c_and_one_safety_quit(self):
+        result = self.fixed_round(wake_complete=True)
+        self.assertEqual(result.get('stopReason'), 'wake-owner-stop-unbound', result)
+        self.assertNotIn('adjustment-dialog', self.round_calls)
+        self.assertEqual(self.round_calls.count('armed'), 1)
+        self.assertEqual(self.round_calls.count('quit'), 1)
+        self.assertTrue(result['safetyHandoff']['recoveryVerified'])
+        self.assertEqual(result['nativeDisableObserved'], 1)
+        self.assertEqual(result['confirmedRequests'], 3)
+        self.assertTrue(G.D.CLOCK.load_private(self.gate.native_budget_directory / 'policy.json')['wakeOwnerCompleteObservation'])
 
     def test_helper_loss_observes_restoration_and_hands_off_without_quit(self):
         result = self.fixed_round(helper_loss=True)
         self.assertTrue(result.get('faultObservationVerified'), result)
         self.assertTrue(result['faultSoftwareRestorationVerified'])
         self.assertTrue(result['faultHandoffRequired'])
+        self.assertTrue(result['firstFaultPermissionsVerified'])
         self.assertTrue((self.root / 'helper-loss-restored-record.private.json').is_file())
         self.assertFalse(result['passed'])
         self.assertEqual(result['stableHelperResources'], dict(measurementAvailable=True, observedSeconds=3.0))
@@ -1381,14 +2113,58 @@ class BatchEvidenceTests(unittest.TestCase):
         self.assertEqual(self.round_calls[first_sample:first_sample + 3], ['sample-helper', 'visual', 'sample-helper'])
         self.assertLess(first_sample + 2, self.round_calls.index('lose-helper'))
         self.assertEqual(self.round_calls.count('lose-helper'), 1)
+        self.assertLess(self.round_calls.index('armed'), self.round_calls.index('waiting'))
+        self.assertLess(self.round_calls.index('waiting'), self.round_calls.index('lose-helper'))
+        self.assertLess(self.round_calls.index('helper-loss-restored'), self.round_calls.index('confirm-helper'))
+        self.assertLess(self.round_calls.index('confirm-helper'), self.round_calls.index('helper-loss-final'))
+        clock = G.D.CLOCK.load_private(self.root / 'helper-loss-clock.json')
+        self.assertEqual(clock['confirmation']['event'], 'confirmed')
+        self.assertIsNotNone(clock['after'])
         self.assertNotIn('quit', self.round_calls)
         self.assertNotIn('sleep-preflight', self.round_calls)
+
+    def test_helper_loss_requires_waiting_probe_before_dispatch(self):
+        result = self.fixed_round(helper_loss=True, helper_loss_case='probe-ended')
+        self.assertEqual(result['stopReason'], 'initial-owner-visual-ended-before-fault')
+        self.assertNotIn('lose-helper', self.round_calls)
+
+    def test_helper_deadline_during_final_read_retains_click_but_never_passes(self):
+        result = self.fixed_round(helper_loss=True, helper_loss_case='expired-during-read')
+        self.assertEqual(result['stopReason'], 'helper-loss-deadline')
+        self.assertFalse(result['faultPhysicalEndpointVerified'])
+        clock = G.D.CLOCK.load_private(self.root / 'helper-loss-clock.json')
+        self.assertEqual(clock['confirmation']['event'], 'confirmed')
+        self.assertIsNone(clock['after'])
+        self.assertNotIn('quit', self.round_calls)
+
+    def test_helper_loss_confirmation_and_final_readback_must_finish_in_window(self):
+        for index, case in enumerate(('cancelled', 'no-answer', 'invalid-response', 'late-final')):
+            with self.subTest(case=case):
+                if index:
+                    self.doCleanups()
+                    self.setUp()
+                result = self.fixed_round(helper_loss=True, helper_loss_case=case)
+                self.assertTrue(result.get('faultSoftwareRestorationVerified'), result)
+                self.assertFalse(result.get('faultPhysicalEndpointVerified'), result)
+                self.assertFalse(result.get('faultObservationVerified'), result)
+                self.assertEqual(result['stopReason'], 'helper-loss-clock-window')
+                self.assertTrue(result['safetyHandoff']['userHandoffRequired'])
+                self.assertFalse(result['safetyHandoff']['recoveryVerified'])
+                clock = G.D.CLOCK.load_private(self.root / 'helper-loss-clock.json')
+                self.assertEqual(clock['after'] is not None, case == 'late-final')
 
     def test_helper_loss_prefix_failure_quits_safely_without_injecting(self):
         result = self.fixed_round(helper_loss=True, helper_loss_case='prefix')
         self.assertTrue(result['safetyHandoff']['recoveryVerified'], result)
         self.assertEqual(self.round_calls.count('quit'), 1)
         self.assertNotIn('lose-helper', self.round_calls)
+
+    def test_changed_permissions_after_stable_confirmation_prevent_fault_dispatch(self):
+        result = self.fixed_round(helper_loss=True, helper_loss_case='changed-before-fault')
+        self.assertEqual(result['stopReason'], 'application-actions-unbound')
+        self.assertTrue(result['safetyHandoff']['recoveryVerified'], result)
+        self.assertNotIn('lose-helper', self.round_calls)
+        self.assertEqual(self.round_calls.count('quit'), 1)
 
     def test_ambiguous_helper_loss_dispatch_never_quits_or_retries(self):
         result = self.fixed_round(helper_loss=True, helper_loss_case='uncertain-send')
@@ -1420,6 +2196,7 @@ class BatchEvidenceTests(unittest.TestCase):
     def test_helper_loss_requires_owner_restoration_proof(self):
         result = self.fixed_round(helper_loss=True, helper_loss_case='missing-owner-proof')
         self.assertEqual(result.get('stopReason'), 'helper-loss-owner-proof-missing', result)
+        self.assertNotIn('confirm-helper', self.round_calls)
         self.assertFalse(result.get('faultPhysicalEndpointVerified'))
 
     def test_helper_loss_rejects_owner_restoration_proof_for_other_owner(self):
@@ -1523,6 +2300,12 @@ class BatchEvidenceTests(unittest.TestCase):
         self.assertTrue(result['safetyHandoff']['recoveryVerified'])
         self.assertNotIn('confirm-configuration', self.round_calls)
         self.assertNotIn('recorder-ready', self.round_calls)
+
+    def test_unresolved_record_prevents_safety_closeout_even_when_desktop_matches(self):
+        result = self.fixed_round(helper_loss=True, helper_loss_case='prefix-residual')
+        self.assertTrue(result['safetyHandoff']['softwareCVerified'])
+        self.assertFalse(result['safetyHandoff']['recoveryVerified'])
+        self.assertEqual(self.round_calls.count('quit'), 1)
 
     def test_confirmed_c_mismatch_stops_before_confirm_and_safety_uses_initial(self):
         result = self.fixed_round(new_c=True, confirmed_c_exit=True, mismatch=True)
@@ -1777,6 +2560,7 @@ class IndependentWakeObservationTests(unittest.TestCase):
             backend = R.BatchMac.__new__(R.BatchMac)
             backend.bundle = root
             backend.gate = SimpleNamespace(power_event={}, wake=1)
+            backend.field = dict(scope=R.SCOPE)
             backend.journal = SimpleNamespace(append=events.append)
             backend.now = lambda: (100, 100)
             backend.capture = lambda name: FIX.capture(1000, 200)
@@ -1804,6 +2588,8 @@ class NativeWitnessTests(unittest.TestCase):
         self.backend.children = {}
         self.backend.initial_owner_visual_process = None
         self.backend.initial_owner_quit_request = None
+        self.backend.initial_owner_quit_worker = None
+        self.backend.report = {}
         self.backend.bundle = Path('/candidate with spaces')
         self.roles_checked = []
         self.backend.gate = SimpleNamespace(roles={'owner': dict(pid=11, executable=self.binding['executable'])},
@@ -1822,6 +2608,45 @@ class NativeWitnessTests(unittest.TestCase):
     def test_exact_read_only_witness_requires_bound_parent_and_stable_kernel_identity(self):
         self.scan()
         self.assertEqual(self.roles_checked, [('owner',)])
+
+    def test_verified_quit_worker_can_only_spawn_read_only_children(self):
+        worker = dict(self.binding, pid=11, parentPID=10)
+        self.backend.gate.roles = {'app': dict(worker, pid=10, parentPID=9)}
+        self.backend.initial_owner_quit_request = {'verified': True}
+        self.backend.initial_owner_quit_worker = worker
+        self.scan(identities=[self.binding, worker, self.binding])
+        self.assertEqual(self.roles_checked, [('app',)])
+        with self.assertRaisesRegex(RuntimeError, 'initial-owner-quit-worker-unbound'):
+            self.scan(identities=[self.binding, dict(worker, startSeconds=99)])
+        with self.assertRaisesRegex(RuntimeError, 'unexpected-controller'):
+            self.scan(worker['executable'] + ' --display-guard /candidate with spaces/state/internal-session 198')
+
+    def test_adopted_helper_witness_still_needs_owner_exit_and_exact_helper(self):
+        gate = self.backend.gate
+        gate.initial_owner_loss = True
+        gate.roles = {'helper': dict(self.binding, pid=11, parentPID=10), 'owner': dict(self.binding, pid=10, parentPID=9)}
+        gate.binaries = {'helper': {'sha256': 'fixture'}}
+        adopted = dict(gate.roles['helper'], parentPID=1)
+        gate.read_process = lambda _: adopted
+        gate.check_recovering_helper = lambda: G.RecoveryBatchGate.check_recovering_helper(gate)
+        self.backend.report['faultHandoffRequired'] = True
+        with patch.object(G.D, 'digest', return_value='fixture'), patch.object(G, 'process_has_exited') as exited:
+            exited.return_value = False
+            with self.assertRaisesRegex(RuntimeError, 'process-reused-or-changed'):
+                self.scan()
+            exited.return_value = True
+            self.scan()
+            for change in (dict(parentPID=9), dict(startSeconds=99), dict(executable='/other')):
+                gate.read_process = lambda _: dict(adopted, **change)
+                with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, 'process-reused-or-changed'):
+                    self.scan()
+
+    def test_cached_role_must_not_hide_same_binary_pid_reuse(self):
+        self.backend.gate.roles['helper'] = self.binding
+        self.backend.children[self.binding['pid']] = (None, self.binding['executable'])
+        with patch.object(G, 'process_has_exited', side_effect=RuntimeError('process-reused-or-changed')):
+            with self.assertRaisesRegex(RuntimeError, 'process-reused-or-changed'):
+                self.scan()
 
     def test_same_binary_extra_controller_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, 'unexpected-controller'):
@@ -1879,6 +2704,7 @@ class NativeWitnessTests(unittest.TestCase):
         calls = []
         gate = self.backend.gate
         gate.roles = {'app': dict(pid=11, executable=self.binding['executable'])}
+        gate.return_to_primary = False
         gate.next_action = 1
         gate.actions = G.ACTIONS
         gate.native_budget_directory = self.backend.bundle
@@ -1956,6 +2782,191 @@ class ProcessExitTests(unittest.TestCase):
                 G.process_has_exited(binding)
 
 
+class SharedBatchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve() / '.local/verification'
+        root.mkdir(mode=0o700, parents=True)
+        self.bundle = root / 'batch-1/candidate'
+        self.bundle.parent.mkdir(mode=0o700)
+        self.bundle.mkdir(mode=0o700)
+        self.budget = root / 'shared-recovery-budgets' / ('a' * 64)
+        self.budget.parent.mkdir(mode=0o700)
+        self.budget.mkdir(mode=0o700)
+        tools = patch.object(R.subprocess, 'check_output', return_value='fixture')
+        tools.start()
+        self.addCleanup(tools.stop)
+        self.sources = {'Package.swift': 'c' * 64}
+        self.matrix = R.shared_matrix(self.budget.name, 'b' * 64, self.sources)
+        G.D.save_new(self.bundle / 'manifest.json', {})
+        G.D.save_new(self.bundle / R.OWNER_COMPLETE_MAP, {})
+        G.D.save_new(self.bundle / 'matrix.json', self.matrix)
+        self.files = {R.APP_IMAGE: self.budget.name, 'bin/extilume-probe': 'b' * 64,
+                      'matrix.json': G.D.digest(self.bundle / 'matrix.json')}
+
+    def slot(self, branch='F4', batch=1, **changed):
+        key = R.slot_id(self.budget.name, branch, batch)
+        field = dict(branch=branch, batch=batch, expectedC=SNAP.snapshot(), matrixSHA256=self.files['matrix.json'],
+                     internalHardwareIdentity=dict(bootSession=FIX.SESSION, registryEntryID=1))
+        field.update(changed)
+        manifest = dict(branch=branch, batch=batch, candidate=key, budgetDirectory=str(self.budget),
+                        files=self.files, sources=self.sources, scope=R.SHARED_BRANCHES[branch])
+        with R.ExitStack() as stack:
+            return R.check_shared_slot(self.bundle, manifest, field, stack)
+
+    def claim(self, branch='F4'):
+        key = R.slot_id(self.budget.name, branch, 1)
+        journal = G.D.Journal(self.budget, key, 'a' * 64)
+        journal.close()
+        return SimpleNamespace(journal=journal, stable_helper_loss=branch == 'H7-H9',
+                               stream=SimpleNamespace(eof=True, connection_error=False, error=None))
+
+    def originals(self, gate, scope):
+        files, receipts = R.settlement_files(scope)
+        native = gate.journal.path.with_suffix('.native')
+        native.mkdir(mode=0o700)
+        G.D.save_new(gate.journal.path.with_suffix('.connections.jsonl'), {})
+        for name in files:
+            if not (self.bundle / name).exists():
+                G.D.save_new(self.bundle / name, {})
+        for name in receipts:
+            G.D.save_new(native / name, {})
+
+    def test_cannot_relocate_budget_or_prepare_outside_verification(self):
+        self.claim()
+        self.budget = self.bundle.parent / 'shared-recovery-budgets' / self.budget.name
+        self.budget.parent.mkdir(mode=0o700)
+        self.budget.mkdir(mode=0o700)
+        with self.assertRaisesRegex(RuntimeError, 'invalid-shared-budget'):
+            self.slot()
+        outside = self.bundle.parents[2] / 'outside'
+        with self.assertRaisesRegex(RuntimeError, 'invalid-shared-budget'):
+            R.prepare_matrix(outside, 'unused', 1)
+        with self.assertRaisesRegex(RuntimeError, 'invalid-shared-budget'):
+            R.prepare(outside, scope=R.FIRST_SUCCESS_OWNER_SCOPE)
+        self.assertFalse(outside.exists())
+
+    def test_missing_journal_with_remaining_debit_blocks_other_branches(self):
+        path = self.claim().journal.path
+        path.unlink()
+        native = path.with_suffix('.native')
+        native.mkdir(mode=0o700)
+        with self.assertRaisesRegex(RuntimeError, 'shared-slot-history-incomplete'):
+            self.slot('F2')
+        native.rmdir()
+        for ext in ('.connections.jsonl', '.settled.json'):
+            orphan = path.with_suffix(ext)
+            G.D.save_new(orphan, {})
+            with self.subTest(ext=ext), self.assertRaisesRegex(RuntimeError, 'shared-slot-history-incomplete'):
+                self.slot('F2')
+            orphan.unlink()
+
+    def test_exactly_three_slots_per_executable_branch_and_no_pending_permissions(self):
+        rows = self.matrix['branches']
+        self.assertEqual(len({key for row in rows.values() for key in row['slots']}), 31)
+        self.assertEqual(len(rows['mode-return']['slots']), 1)
+        with self.assertRaisesRegex(RuntimeError, 'shared-slot-unbound'):
+            self.slot('mode-return', 2)
+        self.assertFalse(set(self.matrix['pending']) & set(rows))
+        self.assertEqual([sum(row[key] for row in rows.values()) for key in (
+            'nativeDisables', 'sleepRequests', 'ownerFaults', 'helperFaults', 'physicalUnplugs', 'primaryReturns')],
+            [12, 4, 6, 1, 1, 1])
+        for n in (False, True, 0, 4):
+            with self.subTest(batch=n), self.assertRaisesRegex(RuntimeError, 'shared-slot-unbound'):
+                self.slot(batch=n)
+        with self.assertRaisesRegex(RuntimeError, 'shared-slot-history-incomplete'):
+            self.slot(batch=2)
+        with self.assertRaisesRegex(RuntimeError, 'shared-slot-unbound'):
+            self.slot(matrixSHA256='f' * 64)
+
+    def test_other_process_or_failed_prefix_stops_remaining_branches(self):
+        with R.ExitStack() as stack:
+            fd = os.open(self.budget, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, fd)
+            R.fcntl.flock(fd, R.fcntl.LOCK_EX | R.fcntl.LOCK_NB)
+            with self.assertRaisesRegex(RuntimeError, 'shared-batch-busy'):
+                self.slot()
+        binding = self.slot()
+        gate = self.claim()
+        self.assertFalse(R.settle_shared_slot(self.bundle, gate, binding, dict(passed=False), {}))
+        with self.assertRaisesRegex(RuntimeError, 'shared-batch-stopped'):
+            self.slot('S5-pause')
+        with self.assertRaisesRegex(RuntimeError, 'shared-slot-used'):
+            self.slot()
+
+    def test_verified_cleanup_advances_only_the_next_slot_and_pins_the_environment(self):
+        binding = self.slot()
+        gate = self.claim()
+        result = dict(passed=True, scope=R.INITIAL_OWNER_COMPLETE_SCOPE)
+        self.assertFalse(R.settle_shared_slot(self.bundle, gate, binding, result, {}))
+        result['firstFaultPermissionsVerified'] = True
+        G.D.save_new(self.bundle / 'result.json', result)
+        with self.assertRaisesRegex(RuntimeError, 'shared-evidence-incomplete'):
+            R.settle_shared_slot(self.bundle, gate, binding, result, {})
+        self.originals(gate, result['scope'])
+        self.assertTrue(R.settle_shared_slot(self.bundle, gate, binding, result, {}))
+        self.assertEqual(self.slot(batch=2), binding)
+        native = gate.journal.path.with_suffix('.native')
+        for path in (native / 'f4-owner-exit.json', native / 'restoration.json', native / 'f4-stop-evidence.json',
+                     gate.journal.path.with_suffix('.connections.jsonl'), self.bundle / 'f4-clock.json'):
+            original = path.read_bytes()
+            path.write_text('changed')
+            with self.subTest(changed=path.name), self.assertRaisesRegex(RuntimeError, 'shared-batch-stopped'):
+                self.slot(batch=2)
+            path.unlink()
+            with self.subTest(missing=path.name), self.assertRaisesRegex(RuntimeError, 'shared-evidence-incomplete'):
+                self.slot('F2')
+            path.write_bytes(original)
+            path.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, 'shared-slot-history-incomplete'):
+            self.slot(batch=3)
+        with self.assertRaisesRegex(RuntimeError, 'shared-batch-stopped'):
+            self.slot('F1', internalHardwareIdentity=dict(bootSession=FIX.SESSION, registryEntryID=2))
+        self.sources['Package.swift'] = 'd' * 64
+        with self.assertRaisesRegex(RuntimeError, 'shared-slot-unbound'):
+            self.slot(batch=2)
+        self.sources['Package.swift'] = 'c' * 64
+        record = self.bundle / 'state/internal-session/recovery-record.json'
+        record.parent.mkdir(mode=0o700, parents=True)
+        G.D.save_new(record, {})
+        with self.assertRaisesRegex(RuntimeError, 'shared-internal-responsibility-pending'):
+            self.slot(batch=2)
+        record.unlink()
+        (self.bundle / 'result.json').write_text('{}')
+        with self.assertRaisesRegex(RuntimeError, 'shared-batch-stopped'):
+            self.slot(batch=2)
+        (self.bundle / 'result.json').unlink()
+        G.D.save_new(self.bundle / 'result.json', result)
+        gate.journal.path.write_text('changed')
+        with self.assertRaisesRegex(RuntimeError, 'shared-batch-stopped'):
+            self.slot('F2')
+
+    def test_helper_observation_alone_never_releases_next_slot(self):
+        binding = self.slot('H7-H9')
+        gate = self.claim('H7-H9')
+        result = dict(passed=False, faultObservationVerified=True, scope=R.STABLE_HELPER_LOSS_SCOPE)
+        self.assertFalse(R.settle_shared_slot(self.bundle, gate, binding, result, dict(completed=True)))
+        result.update(firstFaultPermissionsVerified=True, nativeDisableObserved=1,
+                      faultSoftwareRestorationVerified=True, faultPhysicalEndpointVerified=False,
+                      confirmationOutcome='no-answer')
+        self.assertFalse(R.settle_shared_slot(self.bundle, gate, binding, result, dict(completed=True)))
+        result.update(faultPhysicalEndpointVerified=True, confirmationOutcome='confirmed')
+        self.assertFalse(R.settle_shared_slot(self.bundle, gate, binding, result, {}))
+        with self.assertRaisesRegex(RuntimeError, 'shared-batch-stopped'):
+            self.slot()
+        G.D.save_new(self.bundle / 'result.json', result)
+        G.D.save_new(self.bundle / 'helper-loss-exit-result.json', dict(completed=True))
+        G.D.save_new(self.bundle / 'handoff-pipe-eof.json', dict(connectionEvidenceComplete=True))
+        self.originals(gate, result['scope'])
+        self.assertTrue(R.settle_shared_slot(self.bundle, gate, binding, result, dict(completed=True)))
+        self.assertFalse(G.D.CLOCK.load_private(self.bundle / 'result.json')['passed'])
+        self.assertEqual(self.slot(), binding)
+        (self.bundle / 'helper-loss-closeout-complete.json').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'shared-evidence-incomplete'):
+            self.slot()
+
+
 class FieldBindingTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1964,6 +2975,7 @@ class FieldBindingTests(unittest.TestCase):
         self.bundle.chmod(0o700)
         names = ['Extilume.app/Contents/MacOS/Extilume', 'bin/extilume-probe', 'source/Package.swift']
         names += ['scripts/' + name for name in R.TOOLS]
+        names += ['source/scripts/' + name for name in R.TOOLS]
         for name in names:
             path = self.bundle / name
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1971,7 +2983,7 @@ class FieldBindingTests(unittest.TestCase):
             path.chmod(0o600)
         digest = G.D.digest(self.bundle / names[0])
         self.manifest = dict(version=1, scope=R.SCOPE, candidate=str(uuid.uuid4()),
-            files={name: digest for name in names}, sources={'Package.swift': digest},
+            files={name: digest for name in names}, sources={n[7:]: digest for n in names if n.startswith('source/')},
             macOS=R.platform.mac_ver()[0], architecture=R.platform.machine())
         G.D.save_new(self.bundle / 'manifest.json', self.manifest)
         self.field = dict(approved=True, scope=R.SCOPE, candidate=self.manifest['candidate'],
@@ -2015,6 +3027,65 @@ class FieldBindingTests(unittest.TestCase):
                           maximumSleepRequests=0, normalWakeReadiness=False)
         with self.assertRaisesRegex(RuntimeError, 'field-authorization-required'):
             R.validate_field(self.bundle, self.manifest, self.field)
+
+    def test_wake_complete_requires_one_fault_and_no_normal_stop(self):
+        scope = R.WAKE_OWNER_COMPLETE_SCOPE
+        self.manifest['scope'] = scope
+        for name in (R.OWNER_COMPLETE_TOOL, 'source/' + R.OWNER_COMPLETE_TOOL, R.OWNER_COMPLETE_MAP):
+            path = self.bundle / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            G.D.save_new(path, {})
+            self.manifest['files'][name] = G.D.digest(path)
+        self.manifest['sources'][R.OWNER_COMPLETE_TOOL] = self.manifest['files'][R.OWNER_COMPLETE_TOOL]
+        (self.bundle / 'manifest.json').write_text(json.dumps(self.manifest))
+        field = dict(self.field, scope=scope, manifestSHA256=G.D.digest(self.bundle / 'manifest.json'),
+                     maximumWakeOwnerCompleteFaults=1, actions=list(G.ACTIONS[:-1]),
+                     rescueActions=list(R.SCOPE_RESCUE_ACTIONS[scope]))
+        with patch.object(R, 'validate_owner_complete_site') as validate:
+            R.validate_field(self.bundle, self.manifest, field)
+            validate.assert_called_once_with(self.bundle, {}, 'F4')
+            for change in (dict(maximumWakeOwnerCompleteFaults=True), dict(maximumWakeOwnerCompleteFaults=2),
+                           dict(maximumWakeRestorationOwnerFaults=1), dict(maximumSleepRequests=2),
+                           dict(actions=list(G.ACTIONS)), dict(expectedInitialC=SNAP.snapshot())):
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    R.validate_field(self.bundle, self.manifest, dict(field, **change))
+            site = R.validate_field(self.bundle, self.manifest, field)
+            (self.bundle / R.OWNER_COMPLETE_MAP).write_text('{"changed":true}')
+            self.assertEqual(site, {})
+            with self.assertRaisesRegex(RuntimeError, 'owner-complete-map-changed'):
+                R.frozen_owner_site(self.bundle / R.OWNER_COMPLETE_MAP, self.manifest)
+
+    def test_observer_check_must_complete_before_a_field_gate_exists(self):
+        for outcome, reason in ((subprocess.TimeoutExpired('fixture', 8), 'timeout'),
+                                (SimpleNamespace(returncode=1), 'failed')):
+            with patch.object(R, 'load_owner_complete_debugger'), \
+                 patch.object(R.subprocess, 'Popen') as spawn, \
+                 patch.object(R.subprocess, 'run', side_effect=[outcome]) as run, \
+                 patch.object(G, 'RecoveryBatchGate', side_effect=AssertionError('no quota')), \
+                 self.assertRaisesRegex(RuntimeError, 'owner-complete-check-' + reason):
+                child = spawn.return_value.__enter__.return_value
+                child.poll.return_value = None
+                child.stdout.fileno.return_value, child.stdin.fileno.return_value = 3, 4
+                R.preflight_owner_debugger(self.bundle, 'a'*64, 'b'*64)
+            self.assertEqual(run.call_args.kwargs['timeout'], 8)
+            self.assertEqual(run.call_args.kwargs['pass_fds'], (3, 4))
+            self.assertEqual(spawn.call_args.args[0], [str(self.bundle / R.APP_IMAGE), '--batch-observer-check'])
+            child.kill.assert_called_once_with()
+
+    def test_applied_owner_permissions_are_disjoint_and_exact(self):
+        self.exit_field()
+        for scope in R.APPLIED_OWNER_PHASES:
+            self.manifest['scope'] = scope
+            (self.bundle / 'manifest.json').write_text(json.dumps(self.manifest))
+            field = dict(self.field, scope=scope, manifestSHA256=G.D.digest(self.bundle / 'manifest.json'),
+                         actions=['start', 'lose-owner'], maximumAppliedOwnerFaults=1,
+                         rescueActions=list(R.SCOPE_RESCUE_ACTIONS[scope]))
+            R.validate_field(self.bundle, self.manifest, field)
+            for change in (dict(maximumAppliedOwnerFaults=True), dict(maximumAppliedOwnerFaults=2),
+                           dict(maximumInitialOwnerFaults=1), dict(maximumSleepRequests=1),
+                           dict(actions=['start', 'lose-helper']), dict(maximumNativeDisableAttempts=2)):
+                with self.subTest(scope=scope, change=change), self.assertRaises(RuntimeError):
+                    R.validate_field(self.bundle, self.manifest, dict(field, **change))
 
     def test_helper_loss_requires_separate_scope_and_exact_consumption_limit(self):
         self.exit_field()

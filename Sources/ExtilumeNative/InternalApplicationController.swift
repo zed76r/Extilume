@@ -88,7 +88,12 @@ final class InternalApplicationController: PrimaryApplicationControlling {
 
     func recoverApplication() {
         if workerPID != nil {
-            send(.restore)
+            // A faulted owner has entered stop(). It can retry recovery, but cannot pause for configuration.
+            guard !workerExited, !orderlyFinished, !faultedStopReceived, !recoveryOnly else {
+                publish(.recoveryIncomplete)
+                return
+            }
+            send(finalization.faulted ? .stop : .restore)
         } else if !launchInProgress {
             recoveryOnly = true
             quitting = false
@@ -319,15 +324,27 @@ final class InternalApplicationController: PrimaryApplicationControlling {
                 ? try? ContinuousClock.nanoseconds() : nil
             let completeFaultObservedAt = result == pid && status == SIGKILL
                 ? try? ContinuousClock.nanoseconds() : nil
+            let appliedOwnerFaultObservedAt = result == pid && status == InternalDisableBatchBudget.appliedOwnerFaultExitStatus << 8
+                ? try? ContinuousClock.nanoseconds() : nil
             Self.onMainRunLoop { [weak self] in
                 guard let self, self.workerRun == run, self.workerPID == pid else { return }
                 if let initialOwnerFaultObservedAt {
                     traceInternalLifecycle(.initialOwnerFaultExitObserved, observedAt: initialOwnerFaultObservedAt)
                 }
+                if let appliedOwnerFaultObservedAt,
+                   (try? InternalDisableBatchBudget.configured()?.recordAppliedOwnerExit(
+                       ownerPID: pid, status: exitStatus, observedAt: appliedOwnerFaultObservedAt)) == true {
+                    traceInternalLifecycle(.appliedOwnerFaultExitObserved, observedAt: appliedOwnerFaultObservedAt)
+                }
                 if let completeFaultObservedAt,
                    (try? InternalDisableBatchBudget.configured()?.recordInitialOwnerCompleteExit(
                        ownerPID: pid, status: exitStatus, observedAt: completeFaultObservedAt)) == true {
                     traceInternalLifecycle(.initialOwnerCompleteFaultExitObserved, observedAt: completeFaultObservedAt)
+                }
+                if let completeFaultObservedAt,
+                   (try? InternalDisableBatchBudget.configured()?.recordWakeOwnerCompleteExit(
+                       ownerPID: pid, status: exitStatus, observedAt: completeFaultObservedAt)) == true {
+                    traceInternalLifecycle(.wakeOwnerCompleteFaultExitObserved, observedAt: completeFaultObservedAt)
                 }
                 if let completeFaultObservedAt, self.quitting, self.quitIsCurrent(self.finalization.request),
                    let started = self.quitStopStartedAt, let deadline = self.quitDeadline,
@@ -371,6 +388,7 @@ final class InternalApplicationController: PrimaryApplicationControlling {
             }
             helperSource = process
             process.resume()
+            if workerExited { revokeUnexpectedExit() }
         case .expectation(let expectation):
             do {
                 try expectation.validate()
@@ -386,15 +404,19 @@ final class InternalApplicationController: PrimaryApplicationControlling {
                     }
                 }
                 self.expected = expectation
+                if workerExited || helperExited { revokeUnexpectedExit() }
             } catch { channelDidFail(from: pid); return }
         case .wakeReadinessWaiting:
             guard expected != nil, helperPID != nil, !recoveryOnly else { channelDidFail(from: pid); return }
             guard !quitting, !finalization.faulted else { return }
-            guard verifiedExitRecord == nil, !helperExited else { channelDidFail(from: pid); return }
-            publish(.waiting)
+            guard verifiedExitRecord == nil, !workerExited, !helperExited else { channelDidFail(from: pid); return }
+            publish(.wakeRecovery)
         case .status(let status):
             guard verifiedExitRecord == nil else { channelDidFail(from: pid); return }
             switch status {
+            case .wakeRecovery:
+                // Only the protected worker's readiness event may enter this state.
+                channelDidFail(from: pid)
             case .waiting, .unsupported(_):
                 guard !initialRecordExisted, expected == nil, helperPID == nil, !recoveryOnly else {
                     channelDidFail(from: pid)
@@ -403,8 +425,13 @@ final class InternalApplicationController: PrimaryApplicationControlling {
                 preflightStatus = status
                 break
             default:
-                if finalization.faulted && (status == .applied || status == .manualConfiguration) {
+                if finalization.faulted && !quitting {
+                    // Progress alone must not re-enable the retry button.
+                    if status == .restoringAndQuitting { return }
                     publish(.recoveryIncomplete)
+                    return
+                }
+                if quitting && [.applying, .applied, .manualConfiguration, .unconfirmed, .confirmationFailed].contains(status) {
                     return
                 }
                 if [.recoveryIncomplete, .quitFailed, .quitWaitingForDisplays].contains(status)
@@ -412,7 +439,7 @@ final class InternalApplicationController: PrimaryApplicationControlling {
                     faultedQuitCandidate = false
                     noteWorkerFault()
                 }
-                if status == .applied && (expected == nil || helperPID == nil || helperExited) {
+                if status == .applied && (expected == nil || helperPID == nil || helperExited || workerExited) {
                     channelDidFail(from: pid)
                     return
                 }
@@ -424,17 +451,15 @@ final class InternalApplicationController: PrimaryApplicationControlling {
                     finishQuit(success: false, status: .quitFailed)
                 } else {
                     publish(status)
-                    if quitting && !recoveryOnly && [PrimarySessionStatus.applied, .manualConfiguration, .applicationFailedRestored].contains(status) {
-                        send(.stop)
-                    }
                 }
             }
         case .finished:
             guard recoveryOnly || preflightStatus != nil else { channelDidFail(from: pid); return }
             orderlyFinished = true
         case .faulted:
+            // Process notifications can precede the last frames. Only the bound restoration proof permits exit.
             let mayVerifyExit = quitIsCurrent(finalization.request) && !recoveryOnly
-                && !finalization.faulted && !transportFailed && expected != nil && helperPID != nil && !helperExited
+                && quitStopStartedAt != nil && !finalization.faulted && !transportFailed && expected != nil && helperPID != nil
             noteWorkerFault()
             if mayVerifyExit, quitIsCurrent(finalization.request) {
                 faultedQuitCandidate = true
@@ -462,7 +487,7 @@ final class InternalApplicationController: PrimaryApplicationControlling {
     private func noteWorkerFault() {
         let first = !finalization.faulted
         finalization.noteFault()
-        if first, workerPID != nil, channel != nil { send(.stop) }
+        if first, !quitting, !workerExited, workerPID != nil, channel != nil { send(.stop) }
     }
 
     private func workerDidExit(_ pid: pid_t, succeeded: Bool) {
@@ -471,6 +496,7 @@ final class InternalApplicationController: PrimaryApplicationControlling {
         workerSucceeded = succeeded
         workerSource?.cancel()
         workerSource = nil
+        revokeUnexpectedExit()
         verifyIfFinished()
     }
 
@@ -479,7 +505,15 @@ final class InternalApplicationController: PrimaryApplicationControlling {
         helperExited = true
         helperSource?.cancel()
         helperSource = nil
+        revokeUnexpectedExit()
         verifyIfFinished()
+    }
+
+    private func revokeUnexpectedExit() {
+        // Channel drain and the surviving process's restoration may finish much later.
+        guard !quitting, !recoveryOnly, expected != nil, helperPID != nil, !finalization.faulted else { return }
+        finalization.noteFault()
+        publish(.recoveryIncomplete)
     }
 
     private func channelDidFail(from pid: pid_t, error: Error? = nil) {

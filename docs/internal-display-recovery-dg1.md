@@ -12,7 +12,7 @@
 
 ## 范围与结果
 
-遵守 [design 2a](../openspec/changes/fix-internal-display-recovery/design.md#2a-dg1-只建立正休眠的普通双屏-c-基线)：诊断工具零新增停用、未观察到意外控制进程时，普通内屏主屏完整 C 经实测正休眠后是否出现异常。最多一次普通睡眠，无新 owner／helper、停用、重应用、额外显示提交、模式改写、故障或日常重启。
+遵守 [design 2a](../openspec/changes/archive/2026-12-12-fix-internal-display-recovery/design.md#2a-dg1-只建立正休眠的普通双屏-c-基线)：诊断工具零新增停用、未观察到意外控制进程时，普通内屏主屏完整 C 经实测正休眠后是否出现异常。最多一次普通睡眠，无新 owner／helper、停用、重应用、额外显示提交、模式改写、故障或日常重启。
 
 若日常 App 尚在运行，只有另外明确列入现场范围后，才可对已核 PID／UID／内核映像及文件摘要的既有 `Extilume` 发一次正常退出请求。退出中的原责任补偿单列；退出失败、未得到预期 C 或责任未结清均停止，不强退、不调整主屏凑条件。
 

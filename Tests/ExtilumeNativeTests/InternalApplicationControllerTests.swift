@@ -148,7 +148,7 @@ final class InternalApplicationControllerTests: XCTestCase {
 
     func testSessionStatusesRoundTripThroughGuardChannelCodableShape() throws {
         let statuses: [PrimarySessionStatus] = [
-            .applying, .applied, .manualConfiguration, .manualConfigurationForQuit,
+            .wakeRecovery, .applying, .applied, .manualConfiguration, .manualConfigurationForQuit,
             .applicationFailedRestored, .recoveryIncomplete, .unconfirmed,
             .confirmationFailed, .restoringAndQuitting, .quitFailed, .quitWaitingForDisplays,
             .unsupported("双屏布局不受支持")
@@ -167,7 +167,9 @@ final class InternalApplicationControllerTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let recorder = InternalApplicationTestRecorder()
         let allowFault = DispatchSemaphore(value: 0)
-        defer { allowFault.signal() }
+        let retryReported = DispatchSemaphore(value: 0)
+        let stopSent = DispatchSemaphore(value: 0)
+        defer { allowFault.signal(); retryReported.signal() }
         let internalID = UUID(uuidString: "00000000-0000-4000-8000-000000000031")!
         let externalID = UUID(uuidString: "00000000-0000-4000-8000-000000000032")!
         let c = try DisplayLayout(main: internalID, origins: [
@@ -208,6 +210,7 @@ final class InternalApplicationControllerTests: XCTestCase {
                     XCTAssertEqual(try workerChannel.receive(InternalApplicationCommand.self), .confirmUser)
                     callbacks.status(.manualConfiguration)
                     XCTAssertEqual(try workerChannel.receive(InternalApplicationCommand.self), .reapply)
+                    callbacks.status(.applying)
                     try record.prepareReapplication(current: c, target: a)
                     try record.markApplying()
                     try record.confirmApplied(b, internalEnabled: false)
@@ -216,9 +219,17 @@ final class InternalApplicationControllerTests: XCTestCase {
                     callbacks.status(.applied)
                     XCTAssertEqual(allowFault.wait(timeout: .now() + 3), .success)
                     callbacks.faulted()
+                    callbacks.wakeReadinessWaiting?()
+                    callbacks.status(.applying)
                     callbacks.status(.applied)
-                    callbacks.stopped(false)
                     recorder.setCommand(try workerChannel.receive(InternalApplicationCommand.self))
+                    callbacks.status(.quitFailed)
+                    XCTAssertEqual(try workerChannel.receive(InternalApplicationCommand.self), .stop)
+                    callbacks.status(.restoringAndQuitting)
+                    callbacks.status(.quitFailed)
+                    _ = retryReported.wait(timeout: .now() + 5)
+                    XCTAssertTrue(callbacks.stopped(false))
+                    stopSent.signal()
                 } catch { XCTFail("protocol fixture failed: \(error)") }
             }
             return getpid()
@@ -226,7 +237,8 @@ final class InternalApplicationControllerTests: XCTestCase {
         var controller: InternalApplicationController? = try InternalApplicationController(
             directory: directory, processFactory: factory)
         controller?.startApplication(registerEvents: false) { recorder.append($0) }
-        XCTAssertTrue(pumpMainRunLoop { recorder.statuses.contains(.waiting) })
+        XCTAssertTrue(pumpMainRunLoop { recorder.statuses.contains(.wakeRecovery) })
+        XCTAssertFalse(recorder.statuses.contains(.waiting))
         XCTAssertFalse(recorder.statuses.contains(.recoveryIncomplete))
         controller?.recoverApplication()
         XCTAssertTrue(pumpMainRunLoop { recorder.statuses.contains(.manualConfiguration) })
@@ -234,16 +246,24 @@ final class InternalApplicationControllerTests: XCTestCase {
         XCTAssertTrue(pumpMainRunLoop { recorder.statuses.filter { $0 == .manualConfiguration }.count == 2 })
         controller?.retryApplication()
         XCTAssertTrue(pumpMainRunLoop { recorder.statuses.filter { $0 == .applied }.count == 2 })
+        XCTAssertEqual(Array(recorder.statuses.suffix(2)), [.applying, .applied])
         allowFault.signal()
-        XCTAssertTrue(pumpMainRunLoop { recorder.command == .stop && recorder.statuses.contains(.recoveryIncomplete) })
+        XCTAssertTrue(pumpMainRunLoop {
+            recorder.command == .stop && recorder.statuses.filter { $0 == .recoveryIncomplete }.count == 4
+        })
+        // A failed stop leaves the original owner alive. Retrying must not request a configuration pause.
+        controller?.recoverApplication()
+        XCTAssertTrue(pumpMainRunLoop { recorder.statuses.filter { $0 == .recoveryIncomplete }.count == 5 })
         let faultIndex = try XCTUnwrap(recorder.statuses.firstIndex(of: .recoveryIncomplete))
-        XCTAssertFalse(recorder.statuses[faultIndex...].contains(.applied))
+        XCTAssertTrue(recorder.statuses[faultIndex...].allSatisfy { $0 == .recoveryIncomplete })
         let pending = try XCTUnwrap(RecoveryStore(directory: directory).load())
         XCTAssertEqual(pending.baseline, c)
         XCTAssertEqual(pending.session, initial.session)
         XCTAssertEqual(pending.generation, initial.generation + 1)
         XCTAssertTrue(pending.requiresRecovery)
         XCTAssertFalse(pending.canClear)
+        retryReported.signal()
+        XCTAssertEqual(stopSent.wait(timeout: .now() + 2), .success)
         controller = nil
     }
 
@@ -496,7 +516,7 @@ final class InternalApplicationControllerTests: XCTestCase {
         controller = nil
     }
 
-    func testWaitingEventsRequireBoundSessionAndDoNotOverrideQuit() throws {
+    private func sessionExpectation() throws -> InternalApplicationExpectation {
         let internalID = UUID()
         let externalID = UUID()
         let baseline = try DisplayLayout(main: internalID, origins: [
@@ -506,8 +526,76 @@ final class InternalApplicationControllerTests: XCTestCase {
             internalDisplay: InternalDisplayResponsibility(identity: internalID, baseline: true, applied: false,
                 hardwareIdentity: InternalDisplayHardwareIdentity(bootSession: UUID(), registryEntryID: 1),
                 numericIDHint: 1))
-        let expectation = try InternalApplicationExpectation(record: record)
-        for scenario in ["unbound", "legacy", "quitting"] {
+        return try InternalApplicationExpectation(record: record)
+    }
+
+    func testEitherProcessExitingRevokesSuccessBeforeIPCDrains() throws {
+        let expectation = try sessionExpectation()
+        for ownerExits in [true, false] {
+            let directory = try makeControllerDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            // The child exits on stdin EOF. Keep the independent event channel open past that exit.
+            let input = Pipe()
+            var actions: posix_spawn_file_actions_t?
+            guard posix_spawn_file_actions_init(&actions) == 0 else { throw GuardError.spawn }
+            defer { posix_spawn_file_actions_destroy(&actions) }
+            guard posix_spawn_file_actions_adddup2(&actions, input.fileHandleForReading.fileDescriptor, STDIN_FILENO) == 0,
+                  posix_spawn_file_actions_addclose(&actions, input.fileHandleForWriting.fileDescriptor) == 0
+            else { throw GuardError.spawn }
+            var args = [strdup("/bin/cat"), nil]
+            defer { free(args[0]) }
+            var child: pid_t = 0
+            guard posix_spawn(&child, "/bin/cat", &actions, nil, &args, environ) == 0 else { throw GuardError.spawn }
+            let owner = ownerExits ? child : getpid()
+            let helper = ownerExits ? getpid() : child
+            let late = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            defer { late.signal(); release.signal() }
+            let recorder = InternalApplicationTestRecorder()
+            let controller = try InternalApplicationController(directory: directory, processFactory: { _, channel in
+                DispatchQueue.global().async {
+                    do {
+                        let request = try channel.receive(InternalApplicationHandshakeRequest.self)
+                        try channel.send(InternalApplicationEvent.ready(InternalApplicationHandshakeReply(
+                            challenge: request.challenge, workerPID: owner, workerUID: UInt32(getuid()))))
+                        XCTAssertEqual(try channel.receive(InternalApplicationCommand.self), .start(recoveryOnly: false))
+                        try channel.send(InternalApplicationEvent.expectation(expectation))
+                        try channel.send(InternalApplicationEvent.helperStarted(helper))
+                        try channel.send(InternalApplicationEvent.status(.applied))
+                        guard late.wait(timeout: .now() + 12) == .success else { return }
+                        try channel.send(InternalApplicationEvent.wakeReadinessWaiting)
+                        try channel.send(InternalApplicationEvent.status(.confirmationFailed))
+                        try channel.send(InternalApplicationEvent.status(.manualConfiguration))
+                        try channel.send(InternalApplicationEvent.status(.applied))
+                        _ = release.wait(timeout: .now() + 6)
+                    } catch { XCTFail("exit fixture failed: \(error)") }
+                }
+                return owner
+            })
+            controller.startApplication(registerEvents: false) { recorder.append($0) }
+            defer { withExtendedLifetime(controller) {} }
+            XCTAssertTrue(pumpMainRunLoop { recorder.statuses.contains(.applied) })
+            try input.fileHandleForWriting.close()
+            if !ownerExits { XCTAssertEqual(waitpid(child, nil, 0), child) }
+            XCTAssertTrue(pumpMainRunLoop { recorder.statuses.last == .recoveryIncomplete })
+            if ownerExits {
+                let count = recorder.statuses.count
+                controller.recoverApplication()
+                XCTAssertEqual(recorder.statuses.count, count + 1)
+                XCTAssertEqual(recorder.statuses.last, .recoveryIncomplete)
+            }
+            late.signal()
+            XCTAssertTrue(pumpMainRunLoop { recorder.statuses.filter { $0 == .recoveryIncomplete }.count >= (ownerExits ? 5 : 4) })
+            XCTAssertEqual(recorder.statuses.filter { $0 == .applied }.count, 1)
+            XCTAssertFalse(recorder.statuses.contains(.confirmationFailed))
+            XCTAssertFalse(recorder.statuses.contains(.manualConfiguration))
+            XCTAssertFalse(recorder.statuses.contains(.wakeRecovery))
+        }
+    }
+
+    func testWaitingEventsRequireBoundSessionAndDoNotOverrideQuit() throws {
+        let expectation = try sessionExpectation()
+        for scenario in ["unbound", "legacy", "raw-status", "quitting"] {
             let directory = try makeControllerDirectory()
             let recorder = InternalApplicationTestRecorder()
             let release = DispatchSemaphore(value: 0)
@@ -527,7 +615,12 @@ final class InternalApplicationControllerTests: XCTestCase {
                         if scenario == "quitting" {
                             XCTAssertEqual(try channel.receive(InternalApplicationCommand.self), .stop)
                         }
-                        try channel.send(scenario == "legacy" ? InternalApplicationEvent.status(.waiting) : .wakeReadinessWaiting)
+                        let event: InternalApplicationEvent = switch scenario {
+                        case "legacy": .status(.waiting)
+                        case "raw-status": .status(.wakeRecovery)
+                        default: .wakeReadinessWaiting
+                        }
+                        try channel.send(event)
                         if scenario == "quitting" {
                             try channel.send(InternalApplicationEvent.status(.restoringAndQuitting))
                         }
@@ -551,6 +644,7 @@ final class InternalApplicationControllerTests: XCTestCase {
                 XCTAssertTrue(pumpMainRunLoop { recorder.statuses.contains(.recoveryIncomplete) })
                 XCTAssertFalse(recorder.statuses.contains(.waiting))
             }
+            XCTAssertFalse(recorder.statuses.contains(.wakeRecovery))
             controller = nil
             release.signal()
             try FileManager.default.removeItem(at: directory)

@@ -16,6 +16,7 @@ struct InternalSessionLifecycle {
     private(set) var normalWakeReadiness = false
     private var confirmedWriteFreeConfiguration = false
     private(set) var sleepEpoch = UUID()
+    private(set) var cycle: UInt64 = 0
     private var pendingSleepPreparations = 0
 
     var preparingForSleep: Bool { pendingSleepPreparations != 0 }
@@ -23,7 +24,25 @@ struct InternalSessionLifecycle {
     var permitsRecovery: Bool { !sleeping && !preparingForSleep && !exiting }
     var permitsControls: Bool { permitsRecovery && !pauseRequested && !faulted && !stopRequested && !wakeRecoveryRequired }
     var shouldRecoverAfterWake: Bool { wakeRecoveryRequired && permitsRecovery }
+    // 已完成的手动暂停只允许核对原双屏，不能由此取得重新停用资格。
+    var pausedWakeReadiness: Bool {
+        wakeRecoveryRequired && paused && confirmedWriteFreeConfiguration && !resumeAfterWake && !faulted && !stopRequested
+    }
+    var canCheckWakeTopology: Bool {
+        shouldRecoverAfterWake && !faulted && !stopRequested &&
+            (resumeAfterWake || pausedWakeReadiness)
+    }
     var shouldResumeAfterWake: Bool { paused && permitsControls && resumeAfterWake }
+
+    // A completed readback from before a power transition cannot describe the current desktop.
+    var verifiedApplicationStatus: PrimarySessionStatus? {
+        guard permitsControls else { return nil }
+        return paused ? .manualConfiguration : .applied
+    }
+
+    func stoppedWhileWaiting(observedEpoch: UUID?) -> Bool {
+        observedEpoch == sleepEpoch && normalWakeReadiness && !faulted && !stopRequested
+    }
 
     @discardableResult
     mutating func willSleep() -> Bool {
@@ -33,6 +52,7 @@ struct InternalSessionLifecycle {
                 && !pauseRequested && !faulted && !stopRequested
             resumeAfterWake = resumeAfterWake || (!paused && !pauseRequested && !faulted && !stopRequested)
             sleepEpoch = UUID()
+            if cycle < UInt64.max { cycle += 1 }
         }
         sleeping = true
         pauseRequested = true

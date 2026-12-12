@@ -193,7 +193,7 @@ final class MenuBarApplicationTests: XCTestCase {
     }
 
     func testOnlyExternalStatePermissionsAndDevelopmentMarker() async throws {
-        let states: [PrimarySessionStatus] = [.waiting, .unsupported("条件不符"), .applying, .applied,
+        let states: [PrimarySessionStatus] = [.waiting, .wakeRecovery, .unsupported("条件不符"), .applying, .applied,
             .manualConfiguration, .manualConfigurationForQuit, .applicationFailedRestored, .recoveryIncomplete,
             .unconfirmed, .confirmationFailed, .restoringAndQuitting, .quitFailed, .quitWaitingForDisplays]
         for state in states {
@@ -205,7 +205,7 @@ final class MenuBarApplicationTests: XCTestCase {
             await drainMainQueue()
             let marker = try item("开发版 · 仅外屏尚未准入日用", in: delegate)
             XCTAssertFalse(marker.isEnabled)
-            let modesEnabled = !state.needsRecovery && state != .applying
+            let modesEnabled = !state.needsRecovery && state != .applying && state != .wakeRecovery
                 && state != .restoringAndQuitting && state != .manualConfigurationForQuit
             XCTAssertEqual(try item(DisplayApplicationMode.externalOnly.title, in: delegate).isEnabled, modesEnabled)
             XCTAssertEqual(try item("恢复双屏以调整排列", in: delegate).isHidden, state != .applied)
@@ -213,8 +213,46 @@ final class MenuBarApplicationTests: XCTestCase {
                            !((state.canConfirmConfiguration && state != .quitFailed) || state == .manualConfiguration))
             XCTAssertEqual(try item("退出并恢复", in: delegate).isEnabled, state.canQuit)
             if state == .applied { XCTAssertNotNil(delegate.menu.item(withTitle: "仅外屏已生效")) }
+            if state == .wakeRecovery || state == .applying {
+                XCTAssertEqual(delegate.automationReply(ApplicationAutomationRequest(action: "status")).actions, ["quit"])
+                XCTAssertEqual(try item(DisplayApplicationMode.externalOnly.title, in: delegate).state, .off)
+            }
+            XCTAssertNil(delegate.automationReply(.init(action: "status")).wakeStates)
+            XCTAssertNil(delegate.automationReply(.init(action: "status")).firstBlockedState)
             XCTAssertTrue(delegate.accessibilityStatusLabel.contains(DisplayApplicationMode.externalOnly.title))
         }
+    }
+
+    func testBatchReplyRetainsRenderedWakePermissionsBetweenPolls() async throws {
+        let session = ModeSession()
+        session.availableModes = [.externalOnly]
+        session.selectedMode = .externalOnly
+        let delegate = MenuBarApplicationDelegate(controllerFactory: { session }, batchReady: {})
+        delegate.startSession()
+        let states: [PrimarySessionStatus] = [.wakeRecovery, .manualConfiguration, .applying, .applied]
+        for state in [.applied] + states { session.emit(state) }
+        await drainMainQueue()
+        let reply = try automationEventReply(.init(action: "status"), to: delegate)
+        let history = try XCTUnwrap(reply.wakeStates)
+        XCTAssertEqual(history.map(\.sessionState), states)
+        XCTAssertEqual(history.map(\.appliedCheckmark), [false, false, false, true])
+        XCTAssertEqual(history.map { Set($0.actions) }, [
+            ["quit"], ["apply-externalOnly", "retry", "confirm-configuration", "quit"],
+            ["quit"], ["apply-externalOnly", "restore-for-configuration", "quit"]
+        ])
+        XCTAssertTrue(history.allSatisfy { $0.continuousNs > 0 && $0.stateMode == .externalOnly
+            && $0.selectedMode == .externalOnly && $0.requiresExplicitActivation == false })
+        XCTAssertEqual(history.map(\.continuousNs), history.map(\.continuousNs).sorted())
+        session.emit(.recoveryIncomplete)
+        session.emit(.applied)
+        await drainMainQueue()
+        let afterFault = try automationEventReply(.init(action: "status"), to: delegate)
+        let overflow = try XCTUnwrap(afterFault.wakeStates)
+        XCTAssertEqual(overflow.count, 5)
+        XCTAssertEqual(overflow.last?.sessionState, .recoveryIncomplete)
+        XCTAssertEqual(afterFault.firstBlockedState?.continuousNs, overflow.last?.continuousNs)
+        XCTAssertEqual(afterFault.firstBlockedState?.appliedCheckmark, false)
+        XCTAssertEqual(afterFault.firstBlockedState?.actions, ["retry-recovery"])
     }
 
     func testMenuShowsFixedModeAndUpdatesObservedStatus() async throws {

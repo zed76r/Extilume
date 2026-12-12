@@ -87,12 +87,14 @@ final class InternalDisableBatchBudgetTests: XCTestCase {
         return (record, processes)
     }
 
-    private func authorizeInitialOwnerFault(hash: String? = nil, prefix: String = "initial-owner-fault") throws {
+    private func authorizeInitialOwnerFault(hash: String? = nil, prefix: String = "initial-owner-fault",
+                                            confirmedAt: UInt64? = nil) throws {
         guard exists(prefix + "-ready.json"), !exists(prefix + "-authorized.json") else { return }
         let directory = try LayoutCloseoutDirectory(root.path)
         let bytes = try directory.read(prefix + "-ready.json")
         let request = InternalDisableBatchBudget.InitialOwnerFaultAuthorization(
-            preparationSHA256: hash ?? layoutCloseoutSHA256(bytes), requestedAtNanoseconds: time
+            preparationSHA256: hash ?? layoutCloseoutSHA256(bytes), requestedAtNanoseconds: time,
+            stableConfirmedAtNanoseconds: confirmedAt
         )
         try directory.write(prefix + "-authorized.json", value: request)
     }
@@ -423,6 +425,300 @@ final class InternalDisableBatchBudgetTests: XCTestCase {
         let processes: [String: ApplicationAutomationTarget]
     }
 
+    private func primaryReturnFixture() throws -> (InternalDisableBatchBudget, Snapshot, InternalDisplayState, [UInt32: DisplayOrigin]) {
+        let (initial, _) = try initialOwnerFixture()
+        let policy = InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 250,
+                                                       exitOnly: true, returnToPrimary: true)
+        try JSONEncoder().encode(policy).write(to: root.appendingPathComponent("policy.json"))
+        let directory = try LayoutCloseoutDirectory(root.path)
+        let app = try ApplicationAutomationTarget.read(pid: getpid())
+        try FileManager.default.removeItem(at: root.appendingPathComponent("app-process.json"))
+        try directory.write("app-process.json", value: app)
+        try directory.write("initial-consumed.json", value: UInt64(110))
+        var restored = initial
+        let external = restored.applied.main
+        try restored.confirmApplied(DisplayLayout(main: external, origins: [external: DisplayOrigin(x: 0, y: 0)]), internalEnabled: false)
+        restored.beginRestoration()
+        try restored.confirmRestored(actual: restored.baseline, internalEnabled: true)
+        try restored.confirmIndependentGuardVerification()
+        let expectation = try InternalApplicationExpectation(record: restored)
+        try directory.write("primary-authorized.json", value: InternalDisableBatchBudget.PrimaryAuthorization(
+            app: app, session: expectation.session, generation: 1, requestedAtNanoseconds: 210))
+        time = 220
+        let gate = try budget()
+        try gate.recordRestoration(restored, expectation: expectation)
+        let mode = DisplayModeState(width: 1000, height: 800, pixelWidth: 2000, pixelHeight: 1600,
+                                    refreshRate: 60, ioDisplayModeID: 1)
+        let displays = [DisplayState(id: 1, identity: .builtIn, identityUUID: expectation.internalIdentity,
+            isOnline: true, isActive: true, isMain: true, isMirrored: false, originX: 0, originY: 0,
+            width: 1000, height: 800, rotation: 0, mode: mode),
+            DisplayState(id: 2, identity: .physical, identityUUID: external,
+            isOnline: true, isActive: true, isMain: false, isMirrored: false, originX: 1728, originY: 0,
+            width: 1000, height: 800, rotation: 0, mode: mode)]
+        let hardware = try XCTUnwrap(expectation.hardware)
+        let inner = InternalDisplayState(id: 1, identityUUID: expectation.internalIdentity, isBuiltIn: true,
+            isOnline: true, isActive: true, hardwareIdentity: hardware, reportedIdentityUUID: expectation.internalIdentity)
+        return (gate, Snapshot(displays: displays), inner, [1: DisplayOrigin(x: -1728, y: 0), 2: DisplayOrigin(x: 0, y: 0)])
+    }
+
+    func testPrimaryReturnConsumesOneExactWriteAndChecksReceipt() throws {
+        let (gate, snapshot, inner, origins) = try primaryReturnFixture()
+        XCTAssertTrue(gate.allowsReturnToPrimary)
+        XCTAssertThrowsError(try gate.validatePrimaryWrite(origins, consumed: false, verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner }))
+        try gate.preparePrimaryController(verifyInternalClear: {})
+        XCTAssertThrowsError(try gate.preparePrimaryController(verifyInternalClear: {}))
+        try gate.consumePrimaryWrite(origins, verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner })
+        try gate.validatePrimaryWrite(origins, consumed: true, verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner })
+        XCTAssertThrowsError(try gate.consumePrimaryWrite(origins, verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner }))
+        XCTAssertTrue(exists("primary-consumed.json"))
+    }
+
+    func testPrimaryReturnRejectsChangedLayoutIdentityAndStop() throws {
+        let (gate, snapshot, inner, origins) = try primaryReturnFixture()
+        XCTAssertThrowsError(try gate.preparePrimaryController(verifyInternalClear: { throw RecoveryError.unfinishedTransaction }))
+        XCTAssertFalse(exists("primary-controller-created.json"))
+        try gate.preparePrimaryController(verifyInternalClear: {})
+        XCTAssertThrowsError(try gate.consumePrimaryWrite([1: DisplayOrigin(x: 0, y: 0)], verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner }))
+        let wrong = InternalDisplayState(id: 3, identityUUID: inner.identityUUID, isBuiltIn: true,
+            isOnline: true, isActive: true, hardwareIdentity: inner.hardwareIdentity, reportedIdentityUUID: inner.identityUUID)
+        XCTAssertThrowsError(try gate.consumePrimaryWrite(origins, verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in wrong }))
+        try LayoutCloseoutDirectory(root.path).write("stopped", data: Data())
+        XCTAssertThrowsError(try gate.consumePrimaryWrite(origins, verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner }))
+        XCTAssertFalse(exists("primary-consumed.json"))
+    }
+
+    func testPrimaryReturnRejectsExpiredAuthorizationAndChangedReceipt() throws {
+        let (gate, snapshot, inner, origins) = try primaryReturnFixture()
+        try gate.preparePrimaryController(verifyInternalClear: {})
+        time = 250
+        XCTAssertThrowsError(try gate.consumePrimaryWrite(origins, verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner }))
+        time = 220
+        try Data("{}".utf8).write(to: root.appendingPathComponent("restoration.json"))
+        XCTAssertThrowsError(try gate.consumePrimaryWrite(origins, verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner }))
+        XCTAssertFalse(exists("primary-consumed.json"))
+    }
+
+    func testPrimaryReturnConsumesPermitBeforeFinalClearance() throws {
+        let (gate, snapshot, inner, origins) = try primaryReturnFixture()
+        try gate.preparePrimaryController(verifyInternalClear: {})
+        var calls = 0
+        XCTAssertThrowsError(try gate.consumePrimaryWrite(origins, verifyInternalClear: {
+            calls += 1
+            if calls == 3 { throw RecoveryError.unfinishedTransaction }
+        }, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner }))
+        XCTAssertTrue(exists("primary-consumed.json"))
+        XCTAssertThrowsError(try gate.consumePrimaryWrite(origins, verifyInternalClear: {}, snapshotReader: { snapshot }, internalReader: { _, _, _ in inner }))
+    }
+
+    func testPrimaryReturnRejectsConflictingPolicy() throws {
+        for policy in [
+            InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 250, returnToPrimary: true),
+            InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 250, exitOnly: true,
+                                               noWakeDisable: true, returnToPrimary: true),
+            InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 250, exitOnly: true,
+                                               stableHelperLoss: true, returnToPrimary: true)
+        ] {
+            try JSONEncoder().encode(policy).write(to: root.appendingPathComponent("policy.json"))
+            XCTAssertThrowsError(try budget())
+        }
+    }
+
+    private func appliedOwnerFixture(_ phase: String = "first-success") throws -> (InternalDisableBatchBudget, RecoveryRecord, [Int32: ApplicationAutomationTarget]) {
+        let (initial, previous) = try initialOwnerFixture()
+        let directory = try LayoutCloseoutDirectory(root.path)
+        let policy = InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 180_000_000_100,
+                                                       exitOnly: true, appliedOwnerLoss: phase)
+        try JSONEncoder().encode(policy).write(to: root.appendingPathComponent("policy.json"))
+        let app = try ApplicationAutomationTarget.read(pid: getpid())
+        try FileManager.default.removeItem(at: root.appendingPathComponent("app-process.json"))
+        try directory.write("app-process.json", value: app)
+        var processes = previous
+        processes[app.pid] = app
+        var record = initial
+        let outer = record.applied.main
+        let disabled = try DisplayLayout(main: outer, origins: [outer: DisplayOrigin(x: 0, y: 0)])
+        try record.confirmApplied(disabled, internalEnabled: false)
+        time = 110
+        let gate = try budget()
+        try gate.consume(wakeAt: nil)
+        time = 200
+        try gate.prepareAppliedOwner(record, appPID: app.pid, ownerPID: 42, helperPID: 43,
+                                     readProcess: { try XCTUnwrap(processes[$0]) }) {}
+        return (gate, record, processes)
+    }
+
+    func testAppliedOwnerFaultRequiresAuthorizationAndBindsExit() throws {
+        let (gate, record, processes) = try appliedOwnerFixture()
+        XCTAssertFalse(try gate.consumeAppliedOwnerFault(record: record, readProcess: { try XCTUnwrap(processes[$0]) }) {})
+        try LayoutCloseoutDirectory(root.path).write("stopped", data: Data())
+        try authorizeInitialOwnerFault(prefix: "applied-owner")
+        XCTAssertTrue(try gate.consumeAppliedOwnerFault(record: record, readProcess: { try XCTUnwrap(processes[$0]) }) {})
+        XCTAssertThrowsError(try gate.consumeAppliedOwnerFault(record: record, readProcess: { try XCTUnwrap(processes[$0]) }) {})
+        XCTAssertThrowsError(try gate.consumeInitialOwnerFaultQuit())
+        time = 201
+        XCTAssertThrowsError(try gate.recordAppliedOwnerExit(ownerPID: 43, status: 85 << 8, observedAt: 201))
+        XCTAssertThrowsError(try gate.recordAppliedOwnerExit(ownerPID: 42, status: 0, observedAt: 201))
+        XCTAssertTrue(try gate.recordAppliedOwnerExit(ownerPID: 42, status: 85 << 8, observedAt: 201))
+        XCTAssertEqual(gate.verifiedQuitAction, quitRestoredInitialOwnerAction)
+        XCTAssertThrowsError(try gate.consumeInitialOwnerFaultQuit())
+        let app = try ApplicationAutomationTarget.read(pid: getpid())
+        let mode = DisplayModeState(width: 1000, height: 800, pixelWidth: 2000, pixelHeight: 1600,
+                                    refreshRate: 60, ioDisplayModeID: 1)
+        let displays = [DisplayIdentity.builtIn, .physical].enumerated().map { index, identity in
+            DisplayState(id: UInt32(index + 1), identity: identity, identityUUID: UUID(), isOnline: true,
+                         isActive: true, isMain: index == 0, isMirrored: false, originX: CGFloat(1000 * index),
+                         originY: 0, width: 1000, height: 800, rotation: 0, mode: mode)
+        }
+        let quit = InternalDisableBatchBudget.PhysicalUnplugQuit(app: app, requestedAtNanoseconds: 202,
+            deadlineNanoseconds: 240, recordSHA256: String(repeating: "a", count: 64), reconnectedSnapshot: Snapshot(displays: displays))
+        try LayoutCloseoutDirectory(root.path).write("applied-owner-quit-request.json", value: quit)
+        time = 203
+        _ = try gate.consumeInitialOwnerFaultQuit()
+        XCTAssertTrue(exists("applied-owner-quit-consumed.json"))
+        XCTAssertThrowsError(try gate.consumeInitialOwnerFaultQuit())
+    }
+
+    func testAppliedOwnerFaultRequiresActiveConfirmationAndHonorsCancellation() throws {
+        let (gate, record, processes) = try appliedOwnerFixture("stable")
+        let directory = try LayoutCloseoutDirectory(root.path)
+        try directory.write("stopped", data: Data())
+        try authorizeInitialOwnerFault(prefix: "applied-owner")
+        XCTAssertThrowsError(try gate.consumeAppliedOwnerFault(record: record, readProcess: { try XCTUnwrap(processes[$0]) }) {})
+        XCTAssertFalse(exists("applied-owner-decision.json"))
+        time = 202
+        try JSONEncoder().encode(InternalDisableBatchBudget.InitialOwnerFaultAuthorization(
+            preparationSHA256: layoutCloseoutSHA256(try directory.read("applied-owner-ready.json")),
+            requestedAtNanoseconds: time, stableConfirmedAtNanoseconds: 201)).write(to: root.appendingPathComponent("applied-owner-authorized.json"))
+        try directory.write("applied-owner-decision.json", data: Data())
+        XCTAssertThrowsError(try gate.consumeAppliedOwnerFault(record: record, readProcess: { try XCTUnwrap(processes[$0]) }) {})
+        XCTAssertTrue(try directory.read("applied-owner-decision.json").isEmpty)
+    }
+
+    func testAppliedOwnerStableFaultAfterConfirmationAndLostProtection() throws {
+        let (gate, record, processes) = try appliedOwnerFixture("stable")
+        let directory = try LayoutCloseoutDirectory(root.path)
+        try directory.write("stopped", data: Data())
+        time = 202
+        try authorizeInitialOwnerFault(prefix: "applied-owner", confirmedAt: 201)
+        XCTAssertThrowsError(try gate.consumeAppliedOwnerFault(record: record, readProcess: { try XCTUnwrap(processes[$0]) }) {
+            throw RecoveryError.unfinishedTransaction
+        })
+        XCTAssertFalse(exists("applied-owner-decision.json"))
+        XCTAssertTrue(try gate.consumeAppliedOwnerFault(record: record, readProcess: { try XCTUnwrap(processes[$0]) }) {})
+    }
+
+    func testAppliedOwnerPolicyRejectsInvalidAndConflictingScopes() throws {
+        for policy in [
+            InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 250, exitOnly: true, appliedOwnerLoss: "unknown"),
+            InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 250, appliedOwnerLoss: "stable"),
+            InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 250, exitOnly: true,
+                                               initialOwnerLoss: true, appliedOwnerLoss: "first-success")
+        ] {
+            try JSONEncoder().encode(policy).write(to: root.appendingPathComponent("policy.json"))
+            XCTAssertThrowsError(try budget())
+        }
+    }
+
+    private struct WakeCompleteStopFixture: Encodable {
+        let branch: String
+        let recordAtStop: RecoveryRecord
+        let processes: [String: ApplicationAutomationTarget]
+    }
+
+    private func wakeCompleteFixture() throws -> (InternalDisableBatchBudget, RecoveryRecord, [Int32: ApplicationAutomationTarget]) {
+        let (initial, oldProcesses) = try initialOwnerFixture(completeObservation: true)
+        let directory = try LayoutCloseoutDirectory(root.path)
+        let policy = InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 250,
+                                                       normalWakeReadiness: true, wakeOwnerCompleteObservation: true)
+        try JSONEncoder().encode(policy).write(to: root.appendingPathComponent("policy.json"))
+        try directory.write("wake-authorized.json", value: UInt64(150))
+        let app = try ApplicationAutomationTarget.read(pid: getpid())
+        try FileManager.default.removeItem(at: root.appendingPathComponent("app-process.json"))
+        try directory.write("app-process.json", value: app)
+        var processes = oldProcesses
+        processes[app.pid] = app
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(initial)) as? [String: Any])
+        json["generation"] = 2
+        let applying = try JSONDecoder().decode(RecoveryRecord.self, from: JSONSerialization.data(withJSONObject: json))
+        time = 110
+        let gate = try budget()
+        try gate.consume(wakeAt: nil)
+        time = 200
+        return (gate, applying, processes)
+    }
+
+    func testWakeOwnerCompleteRequiresBoundRelease() throws {
+        let (gate, _, _) = try wakeCompleteFixture()
+        XCTAssertThrowsError(try gate.consume(wakeAt: 160, configurationReadyAt: 180))
+        XCTAssertFalse(exists("wake-consumed.json"))
+    }
+
+    func testWakeOwnerCompleteRejectsUnboundAuthorization() throws {
+        let (gate, record, processes) = try wakeCompleteFixture()
+        let app = try ApplicationAutomationTarget.read(pid: getpid())
+        XCTAssertThrowsError(try gate.prepareWakeOwnerComplete(record, appPID: app.pid, ownerPID: 42, helperPID: 43,
+            wakeAt: 160, configurationReadyAt: 180, readProcess: { try XCTUnwrap(processes[$0]) }) {
+            try self.authorizeInitialOwnerFault(hash: String(repeating: "a", count: 64), prefix: "wake-owner-complete")
+        })
+        XCTAssertFalse(exists("wake-owner-complete-released.json"))
+        XCTAssertThrowsError(try gate.consume(wakeAt: 160, configurationReadyAt: 180))
+    }
+
+    func testWakeOwnerCompleteRejectsLostProtectionBeforeRelease() throws {
+        let (gate, record, processes) = try wakeCompleteFixture()
+        let app = try ApplicationAutomationTarget.read(pid: getpid())
+        XCTAssertThrowsError(try gate.prepareWakeOwnerComplete(record, appPID: app.pid, ownerPID: 42, helperPID: 43,
+            wakeAt: 160, configurationReadyAt: 180, readProcess: { try XCTUnwrap(processes[$0]) }) {
+            if self.exists("wake-owner-complete-ready.json") { throw RecoveryError.unfinishedTransaction }
+        })
+        XCTAssertFalse(exists("wake-owner-complete-released.json"))
+        XCTAssertThrowsError(try gate.consume(wakeAt: 160, configurationReadyAt: 180))
+    }
+
+    func testWakeOwnerCompleteBindsExitAndRestrictedQuit() throws {
+        let (gate, record, processes) = try wakeCompleteFixture()
+        let app = try ApplicationAutomationTarget.read(pid: getpid())
+        try gate.prepareWakeOwnerComplete(record, appPID: app.pid, ownerPID: 42, helperPID: 43,
+                                          wakeAt: 160, configurationReadyAt: 180,
+                                          readProcess: { try XCTUnwrap(processes[$0]) }) {
+            try self.authorizeInitialOwnerFault(prefix: "wake-owner-complete")
+        }
+        try gate.consume(wakeAt: 160, configurationReadyAt: 180)
+        let directory = try LayoutCloseoutDirectory(root.path)
+        let ready = try directory.read("wake-owner-complete-ready.json")
+        let stop = WakeCompleteStopFixture(branch: "F2", recordAtStop: record,
+            processes: ["app": app, "owner": try XCTUnwrap(processes[42]), "helper": try XCTUnwrap(processes[43])])
+        let bytes = try JSONEncoder().encode(stop)
+        try directory.write("f2-stop-evidence.json", data: bytes)
+        let request = InternalDisableBatchBudget.InitialOwnerCompleteTermination(
+            owner: try XCTUnwrap(processes[42]), preparationSHA256: layoutCloseoutSHA256(ready),
+            stopSHA256: layoutCloseoutSHA256(bytes), requestedAtNanoseconds: 210, deadlineNanoseconds: 240)
+        try directory.write("f2-owner-termination.json", value: request)
+        try directory.write("stopped", data: Data())
+        time = 212
+        XCTAssertThrowsError(try gate.recordWakeOwnerCompleteExit(ownerPID: 42, status: 0, observedAt: 211))
+        XCTAssertThrowsError(try gate.recordWakeOwnerCompleteExit(ownerPID: 43, status: SIGKILL, observedAt: 211))
+        XCTAssertTrue(try gate.recordWakeOwnerCompleteExit(ownerPID: 42, status: SIGKILL, observedAt: 211))
+        XCTAssertThrowsError(try gate.recordWakeOwnerCompleteExit(ownerPID: 42, status: SIGKILL, observedAt: 211))
+        XCTAssertEqual(gate.verifiedQuitAction, quitRestoredWakeOwnerAction)
+        XCTAssertThrowsError(try gate.consumeWakeRestorationOwnerFaultQuit())
+        XCTAssertFalse(exists("f2-quit-consumed.json"))
+        let mode = DisplayModeState(width: 1000, height: 800, pixelWidth: 2000, pixelHeight: 1600,
+                                    refreshRate: 60, ioDisplayModeID: 1)
+        let displays = [DisplayIdentity.builtIn, .physical].enumerated().map { index, identity in
+            DisplayState(id: UInt32(index + 1), identity: identity, identityUUID: UUID(), isOnline: true,
+                         isActive: true, isMain: index == 0, isMirrored: false, originX: CGFloat(1000 * index),
+                         originY: 0, width: 1000, height: 800, rotation: 0, mode: mode)
+        }
+        let quit = InternalDisableBatchBudget.PhysicalUnplugQuit(app: app, requestedAtNanoseconds: 213,
+            deadlineNanoseconds: 240, recordSHA256: String(repeating: "a", count: 64), reconnectedSnapshot: Snapshot(displays: displays))
+        try directory.write("f2-quit-request.json", value: quit)
+        time = 214
+        _ = try gate.consumeWakeRestorationOwnerFaultQuit()
+        XCTAssertTrue(exists("f2-quit-consumed.json"))
+        XCTAssertThrowsError(try gate.consumeWakeRestorationOwnerFaultQuit())
+    }
+
     private func wakeRestorationFixture() throws -> (InternalDisableBatchBudget, InternalDisableBatchBudget.WakeRestorationTermination, WakeStopFixture) {
         let (_, firstRecord, helper, owner) = try helperFaultFixture()
         let policy = InternalDisableBatchBudget.Policy(bootSession: boot, started: 100, deadline: 250,
@@ -588,6 +884,53 @@ final class InternalDisableBatchBudgetTests: XCTestCase {
         XCTAssertThrowsError(try gate.consumeHelperFault(record: record, helper: helper, owner: owner))
         XCTAssertEqual(try directory.read("helper-fault-decision.json"), Data())
         XCTAssertFalse(exists(".helper-fault-consumed.pending"))
+    }
+
+    func testHelperFaultExitSamplingRequiresDecisionAndRetriesWithinDeadline() throws {
+        let (gate, record, helper, owner) = try helperFaultFixture()
+        var calls = 0
+        let unexpectedWait: (pid_t) -> (pid_t, Int32, Int32) = { _ in
+            calls += 1
+            return (0, 0, 0)
+        }
+        XCTAssertNil(try gate.helperFaultExitStatusIfObserved(child: helper.pid, wait: unexpectedWait))
+        XCTAssertEqual(calls, 0)
+        try writeHelperFaultRequest(.init(target: helper, session: record.session,
+                                         generation: record.generation, requestedAtNanoseconds: 150))
+        XCTAssertTrue(try gate.consumeHelperFault(record: record, helper: helper, owner: owner))
+        let status = InternalDisableBatchBudget.helperFaultExitStatus << 8
+        let result = try gate.helperFaultExitStatusIfObserved(child: helper.pid, wait: { pid in
+            calls += 1
+            if calls == 1 { return (0, 0, 0) }
+            if calls == 2 { return (-1, 0, EINTR) }
+            return (pid, status, 0)
+        }, pause: { self.time += $0 })
+        XCTAssertEqual(result, status)
+        XCTAssertEqual(calls, 3)
+        XCTAssertThrowsError(try gate.helperFaultExitStatusIfObserved(child: owner.pid, wait: unexpectedWait))
+        XCTAssertNil(try gate.helperFaultExitStatusIfObserved(child: helper.pid, wait: { ($0, 0, 0) }))
+        XCTAssertNil(try gate.helperFaultExitStatusIfObserved(child: helper.pid, wait: { ($0 + 1, status, 0) }))
+        XCTAssertNil(try gate.helperFaultExitStatusIfObserved(child: helper.pid, wait: { _ in (-1, 0, ECHILD) }))
+        time = 10_000_000_150
+        let before = calls
+        XCTAssertNil(try gate.helperFaultExitStatusIfObserved(child: helper.pid, wait: unexpectedWait))
+        XCTAssertEqual(calls, before)
+    }
+
+    func testHelperFaultExitSamplingStopsAtLimitAndClockRollback() throws {
+        let (gate, record, helper, owner) = try helperFaultFixture()
+        try writeHelperFaultRequest(.init(target: helper, session: record.session,
+                                         generation: record.generation, requestedAtNanoseconds: 150))
+        XCTAssertTrue(try gate.consumeHelperFault(record: record, helper: helper, owner: owner))
+        let start = time
+        XCTAssertNil(try gate.helperFaultExitStatusIfObserved(child: helper.pid, wait: { _ in (0, 0, 0) },
+                                                             pause: { self.time += $0 }))
+        XCTAssertEqual(time - start, 100_000_000)
+        time = 200
+        XCTAssertNil(try gate.helperFaultExitStatusIfObserved(child: helper.pid, wait: { _ in
+            self.time -= 1
+            return (helper.pid, InternalDisableBatchBudget.helperFaultExitStatus << 8, 0)
+        }))
     }
 
     func testStableHelperFaultOwnerRestorationPreservesOriginalRecordAndDecision() throws {
@@ -833,6 +1176,24 @@ final class InternalDisableBatchBudgetTests: XCTestCase {
         XCTAssertTrue(exists("stopped"))
         XCTAssertThrowsError(try budget().consume(wakeAt: nil))
         XCTAssertThrowsError(try budget().consume(wakeAt: 150))
+    }
+
+    func testSleepWithoutReapplicationRejectsWakeEvenWithAStalePermit() throws {
+        for observation in [true, false] {
+            let policy = InternalDisableBatchBudget.Policy(
+                bootSession: boot, started: 100, deadline: 1000, normalWakeReadiness: true,
+                wakeOwnerCompleteObservation: observation, noWakeDisable: true
+            )
+            try JSONEncoder().encode(policy).write(to: root.appendingPathComponent("policy.json"))
+            if observation { XCTAssertThrowsError(try budget()) }
+        }
+        let gate = try budget()
+        try gate.consume(wakeAt: nil)
+        time = 200
+        XCTAssertThrowsError(try gate.consume(wakeAt: 150, configurationReadyAt: 160))
+        XCTAssertFalse(exists("wake-consumed.json"))
+        XCTAssertTrue(exists("stopped"))
+        XCTAssertThrowsError(try budget().consume(wakeAt: nil))
     }
 
     func testExitOnlyRestartCannotReclaimInitialBeforeWakeAttempt() throws {

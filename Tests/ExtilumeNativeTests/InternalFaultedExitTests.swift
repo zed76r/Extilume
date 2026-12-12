@@ -143,6 +143,16 @@ final class InternalFaultedExitTests: XCTestCase {
         XCTAssertEqual(run.verifierState.calls.last?.returnedRecord, run.restoredRecord)
     }
 
+    func testHelperExitBeforeFaultFrameStillRequiresReadOnlyProof() throws {
+        let run = try makeRun(secondPeer: .success, helperExitsFirst: true)
+        defer { try? FileManager.default.removeItem(at: run.directory) }
+        XCTAssertEqual(run.results.completion, true, diagnostics(run))
+        XCTAssertEqual(run.factoryState.calls, 2)
+        XCTAssertEqual(try command(in: run.secondCommandURL), .verifyRestored(run.restoredRecord))
+        XCTAssertEqual(run.verifierState.calls.map(\.expectedRecord), [nil, run.restoredRecord])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: run.recordURL.path))
+    }
+
     func testSecondPeerWithDifferentSessionExpectationRetainsRecord() throws {
         let run = try makeRun(secondPeer: .wrongExpectation)
         defer { try? FileManager.default.removeItem(at: run.directory) }
@@ -216,7 +226,8 @@ final class InternalFaultedExitTests: XCTestCase {
         secondPeer: SecondPeerBehavior,
         advanceAfterFinalVerifier: Bool = false,
         changeExpectationAfterFault: Bool = false,
-        normalStop: Bool = false
+        normalStop: Bool = false,
+        helperExitsFirst: Bool = false
     ) throws -> FaultedExitRun {
         let directory = try makeDirectory()
         let recordURL = directory.appendingPathComponent("recovery-record.json")
@@ -261,6 +272,7 @@ final class InternalFaultedExitTests: XCTestCase {
             behavior: secondPeer,
             changeExpectationAfterFault: changeExpectationAfterFault,
             normalStop: normalStop,
+            helperExitsFirst: helperExitsFirst,
             ownedURL: ownedURL,
             restoredURL: restoredURL,
             recordURL: recordURL,
@@ -355,6 +367,7 @@ final class InternalFaultedExitTests: XCTestCase {
         behavior: SecondPeerBehavior,
         changeExpectationAfterFault: Bool,
         normalStop: Bool,
+        helperExitsFirst: Bool,
         ownedURL: URL,
         restoredURL: URL,
         recordURL: URL,
@@ -374,8 +387,10 @@ final class InternalFaultedExitTests: XCTestCase {
     ) -> InternalApplicationProcessFactory {
         { _, channel in
             let index = state.nextIndex()
+            let owner = normalStop ? "owner-normal" : changeExpectationAfterFault ? "owner-changed"
+                : helperExitsFirst ? "owner-late-frame" : "owner"
             let scriptArguments = [
-                index == 0 ? (normalStop ? "owner-normal" : (changeExpectationAfterFault ? "owner-changed" : "owner")) : behavior.rawValue,
+                index == 0 ? owner : behavior.rawValue,
                 ownedURL.path,
                 restoredURL.path,
                 recordURL.path,
@@ -398,7 +413,7 @@ final class InternalFaultedExitTests: XCTestCase {
 
     nonisolated private static func spawnPeer(_ scriptArguments: [String], channel: GuardChannel) throws -> pid_t {
         let script = #"""
-        import json, os, socket, struct, sys, time, uuid
+        import json, os, select, socket, struct, sys, time, uuid
         mode, owned, restored, record, expectation, mismatch, faulted_mismatch, applied, faulted, stopped, command_log, peer_exit, helper_exit, diagnostic = sys.argv[1:]
         step = 'spawned'
         def note_step(value, error=None):
@@ -455,9 +470,11 @@ final class InternalFaultedExitTests: XCTestCase {
                 if helper_pid == 0:
                     channel.close()
                     deadline = time.monotonic() + 4
-                    while os.getppid() == peer_pid and time.monotonic() < deadline:
+                    def pending():
+                        return not os.path.exists(command_log) if mode == 'owner-late-frame' else os.getppid() == peer_pid
+                    while pending() and time.monotonic() < deadline:
                         time.sleep(0.005)
-                    if os.getppid() == peer_pid: os._exit(70)
+                    if pending(): os._exit(70)
                     os.replace(restored, record)
                     touch(helper_exit)
                     os._exit(0)
@@ -471,10 +488,13 @@ final class InternalFaultedExitTests: XCTestCase {
                 stop = receive()
                 with open(command_log, 'w') as output: json.dump({'initial': command, 'stop': stop}, output)
                 assert stop == {'stop': {}}
+                if mode == 'owner-late-frame':
+                    assert os.waitpid(helper_pid, 0) == (helper_pid, 0)
+                    time.sleep(0.1)
                 if mode != 'owner-normal':
                     send_file(faulted)
-                    assert receive() == {'stop': {}}
-                step = 'faulted-acknowledged'
+                    assert not select.select([channel], [], [], 0.1)[0], 'duplicate stop'
+                step = 'stop-received'
                 note_step(step)
                 if mode == 'owner-changed':
                     send_file(faulted_mismatch)

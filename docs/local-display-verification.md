@@ -9,7 +9,7 @@
 | 提案 | 现在推进 | 通过条件 |
 | --- | --- | --- |
 | [add-internal-display-disable-mode](../openspec/changes/archive/2026-10-25-add-internal-display-disable-mode/proposal.md) | 菜单、模式记忆、受保护真实停用／切回／退出、辅助入口和隔离构建 | 实现／开发构建与物理效果分列，App实际接线仍须验收 |
-| [fix-internal-display-recovery](../openspec/changes/fix-internal-display-recovery/proposal.md) | 睡眠画面故障、最新C及主辅／物理故障恢复，承接原5.3／5.4／5.5／5.14 | 具体可证伪修复、同一冻结候选的真实画面及完整恢复证据 |
+| [fix-internal-display-recovery](../openspec/changes/archive/2026-12-12-fix-internal-display-recovery/proposal.md) | 睡眠画面故障、最新C及主辅／物理故障恢复，承接原5.3／5.4／5.5／5.14 | 具体可证伪修复、同一冻结候选的真实画面及完整恢复证据 |
 
 App主体不再等恢复专项全部通过才能写代码；仅外屏必须接真实后端，不能靠占位或禁用功能宣称主体完成。当前允许推进的是研发，日用发布仍须两条线的必需证据均合格；未准入构建不自动根据偏好停用内屏，不替换当前日常程序，任何新的硬件开发验证另行明确范围。
 

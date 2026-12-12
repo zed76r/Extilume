@@ -322,6 +322,14 @@ final class DisplayModeCoordinatorTests: XCTestCase {
         XCTAssertEqual(modes, [.externalPrimary, .externalOnly])
         XCTAssertEqual(internalSession.starts, 1)
         primary.handler?(.quitFailed)
+        internalSession.handler?(.wakeRecovery)
+        await drain()
+        coordinator.selectMode(.externalOnly)
+        coordinator.selectMode(.externalPrimary)
+        coordinator.restoreForConfiguration()
+        XCTAssertEqual(coordinator.selectedMode, .externalOnly)
+        XCTAssertNil(internalSession.quitCompletion)
+        XCTAssertEqual(internalSession.recoveries, 0)
         internalSession.handler?(.applied)
         await drain()
         coordinator.restoreForConfiguration()
@@ -513,6 +521,33 @@ final class DisplayModeCoordinatorTests: XCTestCase {
         internalSession.quitCompletion?(true)
         await drain()
         XCTAssertEqual(calls, 2, "A completed recovery permits a fresh explicit session")
+    }
+
+    func testExternalOnlyRetryAfterRuntimeRecoverySettlesOldOwnerBeforeStarting() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = Session()
+        let fresh = Session()
+        let coordinator = try DisplayModeCoordinator(directory: root, preferences: Preferences()) { _, _, _ in
+            old.starts == 0 ? old : fresh
+        }
+        coordinator.startApplication(registerEvents: false, recoveryOnly: false) { _ in }
+        coordinator.selectMode(.externalOnly)
+        old.handler?(.applied)
+        old.handler?(.recoveryIncomplete)
+        await drain()
+        coordinator.recoverApplication()
+        XCTAssertEqual(old.recoveries, 1)
+        old.handler?(.applicationFailedRestored)
+        await drain()
+        XCTAssertNil(old.quitCompletion)
+        coordinator.retryApplication()
+        XCTAssertEqual(old.retries, 0)
+        XCTAssertEqual(fresh.starts, 0)
+        let settle = try XCTUnwrap(old.quitCompletion)
+        settle(true)
+        await drain()
+        XCTAssertEqual(fresh.starts, 1)
     }
 
     func testRootLeaseBlocksSecondOwnerEvenWithSeparateModeState() throws {

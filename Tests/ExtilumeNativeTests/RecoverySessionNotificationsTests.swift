@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import XCTest
 @testable import ExtilumeNative
@@ -16,6 +17,21 @@ private final class SessionSignals: @unchecked Sendable {
 }
 
 final class RecoverySessionNotificationsTests: XCTestCase {
+    func testOnlyDisplayWakeHintsRecoveryAndOnlyWhileObserverIsAlive() {
+        let center = NotificationCenter()
+        let wake = DispatchSemaphore(value: 0)
+        withExtendedLifetime(RecoveryScreenWakeObserver(center: center) { wake.signal() }) {
+            center.post(name: NSWorkspace.didWakeNotification, object: nil)
+            center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+            center.post(name: RecoverySessionSignal.screenUnlockedNotificationReceived.name, object: nil)
+            XCTAssertEqual(wake.wait(timeout: .now()), .timedOut)
+            center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+            XCTAssertEqual(wake.wait(timeout: .now()), .success)
+        }
+        center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        XCTAssertEqual(wake.wait(timeout: .now()), .timedOut)
+    }
+
     func testOnlyKnownNamesAreObservedAndStopRemovesObservers() {
         let center = NotificationCenter()
         let signals = SessionSignals()

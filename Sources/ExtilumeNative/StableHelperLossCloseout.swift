@@ -28,6 +28,10 @@ private struct StableHelperLossResult: Decodable {
     let faultObservationVerified: Bool
     let faultSoftwareRestorationVerified: Bool
     let faultPhysicalEndpointVerified: Bool
+    let confirmationOutcome: String
+    let confirmationPresentedAtNs: UInt64
+    let confirmationAtNs: UInt64
+    let confirmedReadbackUpperNs: UInt64
     let nativeDisableObserved: Int
     let stopReason: String?
 }
@@ -99,6 +103,7 @@ func closeStableHelperLossRecord(
     let owner = try decoder.decode(ApplicationAutomationTarget.self, from: evidence.read("owner-process.json"))
     let appFile = try evidence.readBound("app-process.json")
     let app = try decoder.decode(ApplicationAutomationTarget.self, from: appFile.bytes)
+    let (readback, readbackOverflow) = fault.request.requestedAtNanoseconds.addingReportingOverflow(result.confirmedReadbackUpperNs)
     guard proof.version == 1, policy.stableHelperLoss == true, policy.exitOnly == true,
           policy.normalWakeReadiness != true, policy.bootSession == (try boot()),
           Set([helper.pid, owner.pid, app.pid]).count == 3, proof.owner == owner, fault.request.target == helper,
@@ -106,7 +111,12 @@ func closeStableHelperLossRecord(
           policy.started <= fault.request.requestedAtNanoseconds,
           fault.request.requestedAtNanoseconds <= fault.consumedAtNanoseconds,
           fault.consumedAtNanoseconds <= proof.verifiedAtNanoseconds, proof.verifiedAtNanoseconds < policy.deadline,
-          proof.verifiedAtNanoseconds <= request.authorizedAtNanoseconds,
+          result.confirmationOutcome == "confirmed",
+          proof.verifiedAtNanoseconds <= result.confirmationPresentedAtNs,
+          result.confirmationPresentedAtNs < result.confirmationAtNs,
+          result.confirmedReadbackUpperNs < 10_000_000_000,
+          !readbackOverflow, result.confirmationAtNs <= readback, readback < policy.deadline,
+          readback <= request.authorizedAtNanoseconds,
           fault.request.session == proof.record.session, fault.request.generation == proof.record.generation,
           layoutCloseoutSHA256(proofFile.bytes) == request.ownerProofSHA256,
           layoutCloseoutSHA256(appFile.bytes) == request.appRegistrationSHA256,

@@ -37,6 +37,7 @@ final class InternalSystemPowerObserver: @unchecked Sendable {
     private let didPrepareForSleep: @Sendable (Bool, Bool) -> Void
     private let didWake: @Sendable () -> Void
     private let onFailure: @Sendable () -> Void
+    let role: InternalLifecycleRole
 
     private var rootPort: io_connect_t = IO_OBJECT_NULL
     private var notificationPort: IONotificationPortRef?
@@ -47,11 +48,13 @@ final class InternalSystemPowerObserver: @unchecked Sendable {
     private var active = false
 
     init(
+        role: InternalLifecycleRole = .controller,
         prepareForSleep: @escaping @Sendable () -> Bool,
         didPrepareForSleep: @escaping @Sendable (Bool, Bool) -> Void,
         didWake: @escaping @Sendable () -> Void,
         onFailure: @escaping @Sendable () -> Void
     ) {
+        self.role = role
         self.prepareForSleep = prepareForSleep
         self.didPrepareForSleep = didPrepareForSleep
         self.didWake = didWake
@@ -143,9 +146,11 @@ final class InternalSystemPowerObserver: @unchecked Sendable {
             },
             didPrepareForSleep: didPrepareForSleep,
             didWake: didWake,
-            trace: { [traceQueue] stage, succeeded in
+            trace: { [traceQueue, role] stage, succeeded in
                 let timestamp = try? ContinuousClock.nanoseconds()
-                traceQueue.async { traceInternalLifecycle(stage, succeeded: succeeded, observedAt: timestamp) }
+                if let timestamp {
+                    traceQueue.async { traceInternalLifecycle(stage, role: role, succeeded: succeeded, observedAt: timestamp) }
+                }
             },
             onFailure: onFailure
         )

@@ -2,6 +2,11 @@ import XCTest
 @testable import ExtilumeNative
 
 final class InternalSystemPowerObserverTests: XCTestCase {
+    func testObserverKeepsExplicitDiagnosticRole() {
+        let observer = InternalSystemPowerObserver(role: .helper, prepareForSleep: { true },
+            didPrepareForSleep: { _, _ in }, didWake: {}, onFailure: {})
+        XCTAssertEqual(observer.role, .helper)
+    }
     func testAcknowledgementMarkersBracketOneAckAfterPreparation() {
         for active in [true, false] {
             for acknowledged in [true, false] {

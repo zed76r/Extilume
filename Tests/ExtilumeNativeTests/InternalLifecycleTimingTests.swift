@@ -5,6 +5,25 @@ import XCTest
 @testable import ExtilumeNative
 
 final class InternalLifecycleTimingTests: XCTestCase {
+    func testSleepContextContainsOnlyAnonymousCycleAndState() throws {
+        var state = InternalSessionLifecycle()
+        state.requestPause()
+        state.willSleep()
+        let line = try internalLifecycleMarker(.manualPauseRequested, role: .controller, at: 123,
+                                               mainThread: false, sleepContext: InternalSleepContext(state))
+        let value = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+        let context = try XCTUnwrap(value["sleepContext"] as? [String: Any])
+        XCTAssertEqual(Set(context.keys), ["cycle", "paused", "resumeAfterWake", "stopRequested", "faulted",
+                                          "sleeping", "preparingForSleep", "wakeRecoveryRequired", "normalWakeReadiness"])
+        XCTAssertEqual(context["cycle"] as? UInt64, 1)
+        XCTAssertEqual(context["sleeping"] as? Bool, true)
+        XCTAssertEqual(context["preparingForSleep"] as? Bool, true)
+        XCTAssertFalse(line.contains(state.sleepEpoch.uuidString))
+        let helper = try internalLifecycleMarker(.powerAcknowledged, role: .helper, at: 124, mainThread: false)
+        let helperValue = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(helper.utf8)) as? [String: Any])
+        XCTAssertEqual(helperValue["role"] as? String, "helper")
+        XCTAssertNil(helperValue["sleepContext"])
+    }
     func testMarkerContainsOnlyFixedLabelsClockAndOutcome() throws {
         let line = try internalLifecycleMarker(.powerAcknowledged, role: .controller,
                                                at: 123_456, mainThread: false, succeeded: false)

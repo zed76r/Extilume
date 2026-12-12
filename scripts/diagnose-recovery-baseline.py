@@ -89,7 +89,7 @@ def private_directory(path):
     return path
 
 
-def signature(snapshot):
+def signature(snapshot, *, main='builtIn'):
     displays = snapshot['displays']
     require(len(displays) == 2, 'incomplete-C')
     result = {}
@@ -107,8 +107,9 @@ def signature(snapshot):
         result[role] = dict(identity=identity, x=WIRE.int32(display['originX']),
                             y=WIRE.int32(display['originY']), main=display['isMain'],
                             rotation=display['rotation'], mode=mode)
-    require(result['builtIn']['main'] is True and result['physical']['main'] is False
-            and result['builtIn']['x'] == result['builtIn']['y'] == 0, 'C-not-internal-main')
+    require(main in ('builtIn', 'physical') and all(value['main'] is (role == main) for role, value in result.items())
+            and result[main]['x'] == result[main]['y'] == 0,
+            'C-not-internal-main' if main == 'builtIn' else 'C-not-external-main')
     require(result['builtIn']['identity'] != result['physical']['identity'], 'identity-conflict')
     return result
 

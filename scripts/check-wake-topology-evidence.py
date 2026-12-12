@@ -16,7 +16,10 @@ def require(value):
 
 def assess(document):
     wake = document['wakeNanoseconds']
-    require(type(wake) is int and 0 <= wake < (1 << 64) - 10_000_000_000)
+    paused = document.get('manualPause', False)
+    require(type(paused) is bool)
+    budget = (60 if paused else 10) * 1_000_000_000
+    require(type(wake) is int and 0 <= wake < (1 << 64) - budget)
     events = document['events']
     require(isinstance(events, list))
     checking = waiting = ready = rejected = False
@@ -29,7 +32,7 @@ def assess(document):
         if not relevant and (ready or rejected or stage not in WRITES | STOPS):
             continue
         at = event.get('continuousNs')
-        require(type(at) is int and wake <= at < wake + 10_000_000_000 and at >= previous)
+        require(type(at) is int and wake <= at < wake + budget and at >= previous)
         require(event.get('type') == 'internal-lifecycle' and event.get('clock') == 'mach_continuous_time/ns')
         previous = at
         if not relevant:
@@ -41,6 +44,16 @@ def assess(document):
             expected = dict(onlineDisplayCount=1 + external, activeDisplayCount=1 + external,
                             activeBuiltInCount=1, activePhysicalCount=external, activeOtherCount=0)
             counts = event.get('recoveryTopology')
+            if paused:
+                context = event.get('sleepContext')
+                require(isinstance(context, dict) and context.get('paused') is True
+                        and context.get('resumeAfterWake') is False and context.get('wakeRecoveryRequired') is True
+                        and context.get('stopRequested') is False and context.get('faulted') is False)
+                if not external and isinstance(counts, dict) and counts.get('activePhysicalCount') in (0, 1):
+                    expected['activePhysicalCount'] = counts['activePhysicalCount']
+                    expected['activeDisplayCount'] = 1 + counts['activePhysicalCount']
+                    require(counts.get('onlineDisplayCount') in (1, 2))
+                    expected['onlineDisplayCount'] = counts['onlineDisplayCount']
             require(isinstance(counts, dict) and counts == expected
                     and all(type(value) is int for value in counts.values()))
         if stage == 'wakeTopologyCheckStarted':

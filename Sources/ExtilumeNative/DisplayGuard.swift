@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Darwin
 import ExtilumeCore
@@ -38,13 +39,18 @@ func internalWakeVerificationRetryDelay(error: Error, attempt: Int, lifecycle: I
 
 private let internalWakeRecoveryBudgetNanoseconds: UInt64 = 10_000_000_000
 
-func internalWakeWitnessDeadline(now: UInt64, elapsed: UInt64?, normalReadiness: Bool = false) -> UInt64? {
+private extension InternalSessionLifecycle {
+    var wakeBudget: UInt64 { pausedWakeReadiness ? 60_000_000_000 : internalWakeRecoveryBudgetNanoseconds }
+}
+
+func internalWakeWitnessDeadline(now: UInt64, elapsed: UInt64?, normalReadiness: Bool = false,
+                                 budget: UInt64 = internalWakeRecoveryBudgetNanoseconds) -> UInt64? {
     if normalReadiness {
         let (deadline, overflow) = now.addingReportingOverflow(5_000_000_000)
         return overflow ? nil : deadline
     }
-    guard let elapsed, elapsed < internalWakeRecoveryBudgetNanoseconds else { return nil }
-    let (deadline, overflow) = now.addingReportingOverflow(internalWakeRecoveryBudgetNanoseconds - elapsed)
+    guard let elapsed, elapsed < budget else { return nil }
+    let (deadline, overflow) = now.addingReportingOverflow(budget - elapsed)
     return overflow ? nil : deadline
 }
 
@@ -57,11 +63,11 @@ func internalWakeInformationRetryDelay(
               !lifecycle.faulted, !lifecycle.stopRequested else { return nil }
         return 0.3
     }
-    guard error as? SnapshotWitnessError == .internalInformationUnavailable || error as? GuardError == .externalTopologyPending,
-          lifecycle.shouldRecoverAfterWake, lifecycle.resumeAfterWake,
-          !lifecycle.faulted, !lifecycle.stopRequested,
-          let elapsed, elapsed < internalWakeRecoveryBudgetNanoseconds else { return nil }
-    return min(0.3, Double(internalWakeRecoveryBudgetNanoseconds - elapsed) / 1_000_000_000)
+    guard lifecycle.canCheckWakeTopology,
+          error as? GuardError == .externalTopologyPending ||
+              (lifecycle.resumeAfterWake && error as? SnapshotWitnessError == .internalInformationUnavailable),
+          let elapsed, elapsed < lifecycle.wakeBudget else { return nil }
+    return min(lifecycle.pausedWakeReadiness ? 1 : 0.3, Double(lifecycle.wakeBudget - elapsed) / 1_000_000_000)
 }
 
 enum InternalWakeRecoveryDeadlineDecision: Equatable {
@@ -76,11 +82,11 @@ func internalWakeRecoveryDeadlineDecision(
     guard lifecycle.sleepEpoch == epoch, lifecycle.wakeRecoveryRequired, !lifecycle.sleeping,
           !lifecycle.faulted, !lifecycle.stopRequested else { return .stale }
     if lifecycle.normalWakeReadiness { return .stale }
-    guard let elapsed, elapsed < internalWakeRecoveryBudgetNanoseconds else {
+    guard let elapsed, elapsed < lifecycle.wakeBudget else {
         lifecycle.fail()
         return .expired
     }
-    return .wait(Double(internalWakeRecoveryBudgetNanoseconds - elapsed) / 1_000_000_000)
+    return .wait(Double(lifecycle.wakeBudget - elapsed) / 1_000_000_000)
 }
 
 func spawnProbe(_ arguments: [String], channel: GuardChannel) throws -> pid_t {
@@ -121,6 +127,29 @@ func internalRecoveryRetryDelay(attemptCount: Int, elapsed: UInt64?) -> TimeInte
     return min(backoff, Double(10_000_000_000 - elapsed) / 1_000_000_000)
 }
 
+func internalWakeWaitingStopIsCancellation(normalReadiness: Bool, checkingWakeTopology: Bool,
+                                           error: Error, epoch: UUID, waitingStopEpoch: UUID?,
+                                           lifecycle: InternalSessionLifecycle) -> Bool {
+    normalReadiness && checkingWakeTopology
+        && (error as? InternalPowerGateError == .suspended || error as? GuardError == .externalTopologyPending)
+        && epoch == lifecycle.sleepEpoch && waitingStopEpoch == epoch && lifecycle.stopRequested && !lifecycle.faulted
+}
+
+// Display power can cycle without system sleep or a layout change. This is only a retry hint.
+final class RecoveryScreenWakeObserver {
+    private let center: NotificationCenter
+    private let token: NSObjectProtocol
+
+    init(center: NotificationCenter = NSWorkspace.shared.notificationCenter,
+         retry: @escaping @Sendable () -> Void) {
+        self.center = center
+        token = center.addObserver(forName: NSWorkspace.screensDidWakeNotification,
+                                   object: nil, queue: nil) { _ in retry() }
+    }
+
+    deinit { center.removeObserver(token) }
+}
+
 final class GuardSession: @unchecked Sendable {
     private let directory: URL
     private let store: RecoveryStore
@@ -135,6 +164,7 @@ final class GuardSession: @unchecked Sendable {
     private var child: pid_t = 0
     private var deathSource: DispatchSourceProcess?
     private var protectionInputSource: DispatchSourceRead?
+    private var appliedOwnerFaultSource: DispatchSourceFileSystemObject?
     private var signals: [DispatchSourceSignal] = []
     private let authorizationLock = NSLock()
     private var authorization = ProtectionAuthorization()
@@ -149,9 +179,14 @@ final class GuardSession: @unchecked Sendable {
     private var powerObserver: InternalSystemPowerObserver?
     private let powerGate = InternalPowerGate()
     private var recoveryDisplayCallbackRegistered = false
+    private var screenWakeObserver: RecoveryScreenWakeObserver?
     private var firstConnectionInvalidation = FirstConnectionInvalidation()
     private var recoveryFailed = false
     private let recoveryClock = InternalRecoveryClock()
+    private let pausedWakeClock = InternalRecoveryClock()
+
+    // 持有授权锁时选取时钟，等待外屏不能占用后续真实故障的恢复预算。
+    private var wakeClock: InternalRecoveryClock { lifecycle.pausedWakeReadiness ? pausedWakeClock : recoveryClock }
     private var recoveryRetryScheduled = false
     private var recoveryEpoch = UUID()
     private var wakePreflightEpoch: UUID?
@@ -160,6 +195,8 @@ final class GuardSession: @unchecked Sendable {
     private var normalWakeReapplication: InternalNormalWakeReapplication?
     private var batchWakeEpoch: UUID?
     private var topologyWaitingEpoch: UUID?
+    private var observedWakeWaitingEpoch: UUID?
+    private var stoppedWakeWaitingEpoch: UUID?
 
     init(
         directory: URL,
@@ -180,6 +217,7 @@ final class GuardSession: @unchecked Sendable {
     }
 
     deinit {
+        appliedOwnerFaultSource?.cancel()
         powerObserver?.stop()
         connectionObserver?.stopObserving()
         if recoveryDisplayCallbackRegistered {
@@ -188,6 +226,9 @@ final class GuardSession: @unchecked Sendable {
     }
 
     func start() throws {
+        if operation == .disableInternal {
+            screenWakeObserver = RecoveryScreenWakeObserver { [weak self] in self?.displayChangedForRecovery() }
+        }
         try InternalSleepPreparation.startSession(on: queue, cleanupPower: { [self] in
             reapplication.invalidate()
             loseProtection()
@@ -302,9 +343,12 @@ final class GuardSession: @unchecked Sendable {
                 } else {
                     print("不改显示设置的保护演练已就绪；连接观察=\(connectionObserver != nil)；输入 status / stop / crash / lose-guard / invalidate-connection。")
                 }
-                if let applicationCallbacks {
-                    let paused = authorizationLock.withLock { lifecycle.paused }
-                    applicationCallbacks.status(paused ? .manualConfiguration : .applied)
+                if let applicationCallbacks,
+                   let status = authorizationLock.withLock({ lifecycle.verifiedApplicationStatus }) {
+                    applicationCallbacks.status(status)
+                    if status == .applied, disableBatchBudget?.appliedOwnerFaultDirectoryDescriptor != nil {
+                        try watchAppliedOwnerFault()
+                    }
                 }
             }
         }
@@ -436,6 +480,20 @@ final class GuardSession: @unchecked Sendable {
                ) {
                 _exit(InternalDisableBatchBudget.initialOwnerFaultExitStatus)
             }
+            if applicationCallbacks != nil, let disableBatchBudget {
+                try disableBatchBudget.prepareWakeOwnerComplete(
+                    durable, appPID: getppid(), ownerPID: getpid(), helperPID: child,
+                    wakeAt: budgetTimes.0, configurationReadyAt: budgetTimes.1,
+                    verifyProtection: {
+                        guard try self.store.load() == durable else { throw RecoveryError.unfinishedTransaction }
+                        try self.checkProtection(durable)
+                        try self.authorizationLock.withLock {
+                            guard self.lifecycle.sleepEpoch == sleepEpoch else { throw GuardError.suspended }
+                            try wakeReadiness?.verifyPrepared(durable, epoch: self.lifecycle.sleepEpoch)
+                        }
+                    }
+                )
+            }
             try disableBatchBudget?.consume(wakeAt: budgetTimes.0, configurationReadyAt: budgetTimes.1)
             try translateProtectedInternalLayout(
                 record: durable, loadRecord: { try self.store.load() },
@@ -522,16 +580,30 @@ final class GuardSession: @unchecked Sendable {
             reapplication.invalidate()
         }
         if command == "stop" {
-            authorizationLock.withLock {
+            let observations = authorizationLock.withLock { () -> ((UInt64, InternalSleepContext)?, (UInt64, InternalSleepContext)?) in
+                let timestamp = disableBatchBudget != nil ? try? ContinuousClock.nanoseconds() : nil
+                let isWaiting = lifecycle.stoppedWhileWaiting(observedEpoch: observedWakeWaitingEpoch)
+                if isWaiting { stoppedWakeWaitingEpoch = lifecycle.sleepEpoch }
+                let waiting = isWaiting ? timestamp.map { ($0, InternalSleepContext(lifecycle)) } : nil
                 recoveryClock.start()
                 lifecycle.requestStop()
+                observedWakeWaitingEpoch = nil
+                let acceptedAt = disableBatchBudget != nil ? try? ContinuousClock.nanoseconds() : nil
+                return (waiting, acceptedAt.map { ($0, InternalSleepContext(lifecycle)) })
             }
+            emitCandidateLifecycle(.stopWhileWakeWaiting, observation: observations.0)
+            emitCandidateLifecycle(.stopRequested, observation: observations.1)
         }
         if command == "restore", operation == .disableInternal {
-            cancelledNormalReadiness = authorizationLock.withLock {
+            let result = authorizationLock.withLock { () -> (Bool, (UInt64, InternalSleepContext)?) in
                 normalWakeReapplication = nil
-                return lifecycle.requestPause()
+                let cancelled = lifecycle.requestPause()
+                observedWakeWaitingEpoch = nil
+                guard disableBatchBudget != nil, let at = try? ContinuousClock.nanoseconds() else { return (cancelled, nil) }
+                return (cancelled, (at, InternalSleepContext(lifecycle)))
             }
+            cancelledNormalReadiness = result.0
+            emitCandidateLifecycle(.manualPauseRequested, observation: result.1)
         }
         let alreadyRestored = cancelledNormalReadiness
         if command == "invalidate-connection" {
@@ -577,6 +649,30 @@ final class GuardSession: @unchecked Sendable {
         }
     }
 
+    private func emitCandidateLifecycle(_ stage: InternalLifecycleStage, observation: (UInt64, InternalSleepContext)?,
+                                        succeeded: Bool? = nil, topology: InternalRecoveryTopologyContext? = nil) {
+        guard let (timestamp, context) = observation else { return }
+        traceInternalLifecycle(stage, succeeded: succeeded, observedAt: timestamp,
+                               recoveryTopology: topology, sleepContext: context)
+    }
+
+    private func traceEpochLifecycle(_ stage: InternalLifecycleStage, epoch: UUID,
+                                     succeeded: Bool? = nil, topology: InternalRecoveryTopologyContext? = nil) {
+        let observation = authorizationLock.withLock { () -> (UInt64, InternalSleepContext)? in
+            guard lifecycle.sleepEpoch == epoch, lifecycle.permitsRecovery,
+                  !lifecycle.faulted, !lifecycle.stopRequested else { return nil }
+            if stage == .wakeTopologyReady { observedWakeWaitingEpoch = nil }
+            if stage == .wakeTopologyWaiting { observedWakeWaitingEpoch = epoch }
+            guard disableBatchBudget != nil, let at = try? ContinuousClock.nanoseconds() else { return nil }
+            return (at, InternalSleepContext(lifecycle))
+        }
+        guard disableBatchBudget != nil else {
+            traceInternalLifecycle(stage, succeeded: succeeded, recoveryTopology: topology)
+            return
+        }
+        emitCandidateLifecycle(stage, observation: observation, succeeded: succeeded, topology: topology)
+    }
+
     private func checkProtection(_ record: RecoveryRecord) throws {
         do { try applicationCallbacks?.checkAccess() }
         catch let error as InternalControlCancellation { throw error }
@@ -590,6 +686,46 @@ final class GuardSession: @unchecked Sendable {
             try authorization.authorize(record: record)
         }
         guard applicationIsCurrent?() != false else { throw InternalControlCancellation.pauseRequested }
+    }
+
+    private func checkAppliedOwnerProtection(_ expected: RecoveryRecord) throws {
+        try applicationCallbacks?.checkAccess()
+        try powerGate.check()
+        try checkProtectedPeer()
+        guard try store.load() == expected, record == expected else { throw RecoveryError.unfinishedTransaction }
+        try authorizationLock.withLock {
+            guard lifecycle.permitsControls, !lifecycle.paused, authorization.ready else { throw GuardError.protectionLost }
+            try authorization.verifyAcknowledgement(record: expected)
+        }
+        guard applicationIsCurrent?() != false else { throw InternalControlCancellation.pauseRequested }
+    }
+
+    private func watchAppliedOwnerFault() throws {
+        guard let budget = disableBatchBudget, let descriptor = budget.appliedOwnerFaultDirectoryDescriptor,
+              let owned = record, child > 1, applicationCallbacks != nil else { throw GuardError.identity }
+        try budget.prepareAppliedOwner(owned, appPID: getppid(), ownerPID: getpid(), helperPID: child) {
+            try self.checkAppliedOwnerProtection(owned)
+        }
+        let watched = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
+        guard watched >= 0 else { throw GuardError.spawn }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: watched, eventMask: .write, queue: queue)
+        source.setCancelHandler { _ = close(watched) }
+        let handle: @Sendable () -> Void = { [weak self] in
+            guard let self, let budget = self.disableBatchBudget,
+                  (try? budget.consumeAppliedOwnerFault(record: owned, verifyProtection: {
+                try self.checkAppliedOwnerProtection(owned)
+            })) == true else { return }
+            guard (try? self.powerGate.check()) != nil, (try? self.store.load()) == owned else { return }
+            self.authorizationLock.withLock {
+                guard self.lifecycle.permitsControls, !self.lifecycle.paused, self.authorization.ready,
+                      (try? self.authorization.verifyAcknowledgement(record: owned)) != nil else { return }
+                _exit(InternalDisableBatchBudget.appliedOwnerFaultExitStatus)
+            }
+        }
+        source.setEventHandler(handler: handle)
+        source.setRegistrationHandler(handler: handle)
+        appliedOwnerFaultSource = source
+        source.resume()
     }
 
     private func checkProtectedPeer() throws {
@@ -706,21 +842,21 @@ final class GuardSession: @unchecked Sendable {
         try checkProtectedPeer()
         guard try store.load() == expected else { throw RecoveryError.unfinishedTransaction }
         try authorizationLock.withLock {
-            guard lifecycle.sleepEpoch == epoch, lifecycle.shouldRecoverAfterWake,
-                  lifecycle.resumeAfterWake, !lifecycle.faulted, !lifecycle.stopRequested else {
+            guard lifecycle.sleepEpoch == epoch, lifecycle.canCheckWakeTopology else {
                 throw InternalPowerGateError.suspended
             }
             guard authorization.ready else { throw GuardError.protectionLost }
             // 醒后只读核验既有责任，尚未进入新控制事务。
             try authorization.verifyAcknowledgement(record: expected)
             guard !expected.sourceUnresolved else { throw RecoveryError.unresolvedSource }
-            if lifecycle.normalWakeReadiness {
+            if lifecycle.normalWakeReadiness || lifecycle.pausedWakeReadiness {
                 guard !expected.requiresRecovery, confirmedWakeTopology?.record == expected else {
                     throw GuardError.protectionLost
                 }
-            } else {
-                guard let elapsed = recoveryClock.elapsedNanoseconds(),
-                      elapsed < internalWakeRecoveryBudgetNanoseconds else { throw GuardError.suspended }
+            }
+            if !lifecycle.normalWakeReadiness {
+                guard let elapsed = wakeClock.elapsedNanoseconds(),
+                      elapsed < lifecycle.wakeBudget else { throw GuardError.suspended }
             }
             if consume { wakePreflightEpoch = epoch }
         }
@@ -758,8 +894,10 @@ final class GuardSession: @unchecked Sendable {
         guard operation == .disableInternal, !stopping else { return false }
         reapplication.cancel()
         if !forSleep { authorizationLock.withLock { _ = lifecycle.requestPause() } }
-        let epoch = authorizationLock.withLock { lifecycle.sleepEpoch }
-        let normalReadiness = forSleep && authorizationLock.withLock { lifecycle.normalWakeReadiness }
+        let (epoch, normalReadiness, pausedReadiness, budget) = authorizationLock.withLock {
+            (lifecycle.sleepEpoch, forSleep && lifecycle.normalWakeReadiness, forSleep && lifecycle.pausedWakeReadiness, lifecycle.wakeBudget)
+        }
+        let readOnlyWake = normalReadiness || pausedReadiness
         let previousWakeRecoveryEpoch = activeWakeRecoveryEpoch
         activeWakeRecoveryEpoch = forSleep && authorizationLock.withLock {
             lifecycle.sleepEpoch == epoch && lifecycle.wakeRecoveryRequired && !lifecycle.sleeping
@@ -773,6 +911,7 @@ final class GuardSession: @unchecked Sendable {
         var attemptedWakePreflight = false
         var completedWakePreflight = false
         var checkingWakeTopology = false
+        var observedTopology: InternalRecoveryTopologyContext?
         do {
             if shouldPreflightWake {
                 attemptedWakePreflight = true
@@ -801,7 +940,8 @@ final class GuardSession: @unchecked Sendable {
                 internalDisplayIDHint = state.id
                 completedWakePreflight = true
             }
-            if forSleep, authorizationLock.withLock({ lifecycle.resumeAfterWake }), let expected = record,
+            if forSleep, authorizationLock.withLock({ lifecycle.sleepEpoch == epoch && lifecycle.canCheckWakeTopology }),
+               let expected = record,
                topologyWaitingEpoch == epoch || confirmedWakeTopology?.record == expected {
                 checkingWakeTopology = true
                 traceInternalLifecycle(.wakeTopologyCheckStarted)
@@ -810,31 +950,33 @@ final class GuardSession: @unchecked Sendable {
                 }
                 try checkWakePreflightAccess(expected, epoch: epoch)
                 let snapshot = try readGuardSnapshot(expected)
+                observedTopology = InternalRecoveryTopologyContext(snapshot: snapshot)
                 guard clamshellState() == "开盖", let responsibility = expected.internalDisplay,
                       let id = internalDisplayIDHint,
                       let deadline = internalWakeWitnessDeadline(
-                        now: try ContinuousClock.nanoseconds(), elapsed: recoveryClock.elapsedNanoseconds(),
-                        normalReadiness: normalReadiness
+                        now: try ContinuousClock.nanoseconds(),
+                        elapsed: (pausedReadiness ? pausedWakeClock : recoveryClock).elapsedNanoseconds(),
+                        normalReadiness: normalReadiness, budget: budget
                       ) else { throw GuardError.suspended }
                 let state = try freshInternalDisplay(
                     identity: responsibility.identity, numericIDHint: id,
                     hardwareIdentity: responsibility.hardwareIdentity, deadlineNanoseconds: deadline,
                     checkAccess: { try self.checkWakePreflightAccess(expected, epoch: epoch) }
                 )
-                let waiting = try anchor.isWaiting(current: snapshot, internalState: state, record: expected)
+                let waiting = try anchor.isWaiting(current: snapshot, internalState: state, record: expected,
+                                                   pausedReadiness: pausedReadiness)
                 try checkWakePreflightAccess(expected, epoch: epoch)
                 if waiting {
-                    traceInternalLifecycle(.wakeTopologyWaiting, recoveryTopology: InternalRecoveryTopologyContext(snapshot: snapshot))
-                    if normalReadiness, topologyWaitingEpoch != epoch { applicationCallbacks?.wakeReadinessWaiting?() }
+                    traceEpochLifecycle(.wakeTopologyWaiting, epoch: epoch, topology: observedTopology)
                     topologyWaitingEpoch = epoch
                     throw GuardError.externalTopologyPending
                 }
-                traceInternalLifecycle(.wakeTopologyReady, succeeded: true, recoveryTopology: InternalRecoveryTopologyContext(snapshot: snapshot))
+                traceEpochLifecycle(.wakeTopologyReady, epoch: epoch, succeeded: true, topology: observedTopology)
                 checkingWakeTopology = false
                 topologyWaitingEpoch = nil
             }
             var restored: RecoveryRecord
-            if normalReadiness {
+            if readOnlyWake {
                 guard let current = record, let anchor = confirmedWakeTopology,
                       current == anchor.record, !current.requiresRecovery, !current.sourceUnresolved,
                       try store.load() == current else { throw RecoveryError.identityConflict }
@@ -850,7 +992,7 @@ final class GuardSession: @unchecked Sendable {
             }
             traceInternalLifecycle(.pauseVerificationStarted)
             let snapshot = try pausedSnapshot(restored)
-            if normalReadiness {
+            if readOnlyWake {
                 guard let anchor = confirmedWakeTopology else { throw RecoveryError.identityConflict }
                 try anchor.verifyComplete(current: snapshot, record: restored)
             } else {
@@ -864,7 +1006,7 @@ final class GuardSession: @unchecked Sendable {
                 record = restored
                 confirmedWakeTopology = try? InternalWakeTopologyReadiness(record: restored, snapshot: snapshot)
             }
-            try authorizationLock.withLock {
+            let pauseObservation = try authorizationLock.withLock { () throws -> (UInt64, InternalSleepContext)? in
                 guard lifecycle.permitsRecovery, lifecycle.sleepEpoch == epoch,
                       !lifecycle.faulted, !lifecycle.stopRequested else { throw InternalPowerGateError.suspended }
                 if normalReadiness {
@@ -874,13 +1016,17 @@ final class GuardSession: @unchecked Sendable {
                         epoch: epoch, topology: anchor, verifiedAt: try ContinuousClock.nanoseconds()
                     )
                 } else if activeWakeRecoveryEpoch == epoch || wakePreflightEpoch == epoch {
-                    guard let elapsed = recoveryClock.elapsedNanoseconds(),
-                          elapsed < internalWakeRecoveryBudgetNanoseconds else { throw GuardError.suspended }
+                    guard !pausedReadiness || lifecycle.pausedWakeReadiness,
+                          let elapsed = wakeClock.elapsedNanoseconds(),
+                          elapsed < lifecycle.wakeBudget else { throw GuardError.suspended }
                 }
                 lifecycle.didRestore(writeFreeConfigurationConfirmed:
                     confirmedWakeTopology?.record == restored && disableBatchBudget?.allowsNormalWakeReadiness != false)
+                guard disableBatchBudget != nil, let at = try? ContinuousClock.nanoseconds() else { return nil }
+                return (at, InternalSleepContext(lifecycle))
             }
-            traceInternalLifecycle(.pauseVerificationFinished)
+            if disableBatchBudget == nil { traceInternalLifecycle(.pauseVerificationFinished) }
+            else { emitCandidateLifecycle(.pauseVerificationFinished, observation: pauseObservation) }
             resetRecoveryCycle(expectedSleepEpoch: epoch)
             guard authorizationLock.withLock({ lifecycle.sleepEpoch == epoch && lifecycle.permitsRecovery }) else { return false }
             if let applicationCallbacks {
@@ -893,28 +1039,31 @@ final class GuardSession: @unchecked Sendable {
             scheduleWakeReapplication(epoch: epoch)
             return true
         } catch {
-            if normalReadiness, authorizationLock.withLock({
-                !lifecycle.faulted && !lifecycle.stopRequested &&
-                    (lifecycle.sleepEpoch != epoch || !lifecycle.resumeAfterWake)
-            }) {
-                return false
+            // A stop can race the last pending read. Decide cancellation and retry from one snapshot.
+            let pending = error as? GuardError == .externalTopologyPending
+            let (cancelled, readinessDelay) = authorizationLock.withLock { () -> (Bool, TimeInterval?) in
+                let stopped = internalWakeWaitingStopIsCancellation(normalReadiness: normalReadiness,
+                    checkingWakeTopology: checkingWakeTopology, error: error, epoch: epoch,
+                    waitingStopEpoch: stoppedWakeWaitingEpoch, lifecycle: lifecycle)
+                if checkingWakeTopology, !pending, observedWakeWaitingEpoch == epoch { observedWakeWaitingEpoch = nil }
+                if stopped || (normalReadiness && !lifecycle.faulted && !lifecycle.stopRequested &&
+                    (lifecycle.sleepEpoch != epoch || !lifecycle.resumeAfterWake)) {
+                    return (true, nil)
+                }
+                guard (attemptedWakePreflight && !completedWakePreflight) || pending else { return (false, nil) }
+                return (false, internalWakeInformationRetryDelay(
+                    error: error, elapsed: wakeClock.elapsedNanoseconds(), lifecycle: lifecycle))
             }
-            if normalReadiness, error as? GuardError != .externalTopologyPending,
+            if cancelled { return false }
+            if normalReadiness, !pending,
                error as? InternalPowerGateError != .suspended { loseProtection() }
-            if checkingWakeTopology, error as? GuardError != .externalTopologyPending {
-                traceInternalLifecycle(.wakeTopologyRejected, succeeded: false, error: error)
+            if checkingWakeTopology, !pending {
+                traceInternalLifecycle(.wakeTopologyRejected, succeeded: false, error: error, recoveryTopology: observedTopology)
             }
             if error as? InternalPowerGateError == .suspended {
                 print("恢复等待系统完成唤醒；保护、模式意图及责任继续保留。")
                 return false
             }
-            let readinessDelay = (attemptedWakePreflight && !completedWakePreflight) || error as? GuardError == .externalTopologyPending
-                ? authorizationLock.withLock {
-                    internalWakeInformationRetryDelay(
-                        error: error, elapsed: recoveryClock.elapsedNanoseconds(), lifecycle: lifecycle
-                    )
-                }
-                : nil
             if let delay = readinessDelay {
                 guard let expected = wakePreflightRecord ?? (topologyWaitingEpoch == epoch ? confirmedWakeTopology?.record : nil) else {
                     loseProtection()
@@ -934,8 +1083,7 @@ final class GuardSession: @unchecked Sendable {
                     guard let self, !self.stopping,
                           self.powerGate.isReady,
                           self.authorizationLock.withLock({
-                              self.lifecycle.sleepEpoch == epoch && self.lifecycle.shouldRecoverAfterWake &&
-                                  self.lifecycle.resumeAfterWake && !self.lifecycle.faulted && !self.lifecycle.stopRequested
+                              self.lifecycle.sleepEpoch == epoch && self.lifecycle.canCheckWakeTopology
                           }) else { return }
                     _ = self.pauseForConfiguration(forSleep: true, attempt: attempt)
                 }
@@ -998,20 +1146,27 @@ final class GuardSession: @unchecked Sendable {
             do {
                 try startConnectionObserver(responsibility: responsibility)
                 try checkProtectedPeer()
-                try authorizationLock.withLock {
+                let reapplicationObservation = try authorizationLock.withLock { () throws -> (UInt64, InternalSleepContext)? in
                     guard lifecycle.sleepEpoch == verifiedEpoch else {
                         throw InternalPowerGateError.suspended
                     }
                     if let readiness { try readiness.verifyPrepared(prepared, epoch: lifecycle.sleepEpoch) }
                     try lifecycle.beginReapplication(isCurrent: stillCurrent())
                     normalWakeReapplication = nil
+                    guard disableBatchBudget != nil, expectedSleepEpoch != nil,
+                          let at = try? ContinuousClock.nanoseconds() else { return nil }
+                    return (at, InternalSleepContext(lifecycle))
                 }
+                emitCandidateLifecycle(.wakeReapplicationStarted, observation: reapplicationObservation)
+                if expectedSleepEpoch != nil { applicationCallbacks?.status(.applying) }
                 resetRecoveryCycle(expectedSleepEpoch: verifiedEpoch)
                 applicationIsCurrent = stillCurrent
                 defer { applicationIsCurrent = nil }
                 applicationCallbacks?.expectation(try InternalApplicationExpectation(record: prepared))
                 try applyPrepared(prepared, wakeReadiness: readiness)
-                if !stopping && !authorizationLock.withLock({ lifecycle.paused }) {
+                if !stopping && authorizationLock.withLock({
+                    lifecycle.sleepEpoch == verifiedEpoch && lifecycle.verifiedApplicationStatus == .applied
+                }) {
                     print("重新应用已独立读回；沿用同一保护进程及最新用户 C，输入 restore 或 stop 恢复。")
                     applicationCallbacks?.status(.applied)
                 }
@@ -1037,23 +1192,35 @@ final class GuardSession: @unchecked Sendable {
     }
 
     private func prepareForSleep() -> Bool {
-        let accepted = authorizationLock.withLock {
-            guard powerGate.willSleep() else { return false }
+        let result = authorizationLock.withLock { () -> (Bool, (UInt64, InternalSleepContext)?) in
+            guard powerGate.willSleep() else { return (false, nil) }
             let previousEpoch = lifecycle.sleepEpoch
-            guard lifecycle.willSleep() else { return false }
+            guard lifecycle.willSleep() else { return (false, nil) }
             if lifecycle.sleepEpoch != previousEpoch {
+                pausedWakeClock.reset()
                 wakePreflightEpoch = nil
                 normalWakeReapplication = nil
+                observedWakeWaitingEpoch = nil
+                stoppedWakeWaitingEpoch = nil
             }
-            return true
+            guard disableBatchBudget != nil, let at = try? ContinuousClock.nanoseconds() else { return (true, nil) }
+            return (true, (at, InternalSleepContext(lifecycle)))
         }
-        guard accepted else { return false }
+        guard result.0 else { return false }
         recoveryClock.willSleep()
         reapplication.invalidate()
         let timestamp = try? ContinuousClock.nanoseconds()
+        let candidate = disableBatchBudget != nil
         // 观察排空可能等待在途控制，不能占用电源确认回调。
         queue.async { [weak self] in
-            traceInternalLifecycle(.sleepRequested, observedAt: timestamp)
+            if candidate { self?.emitCandidateLifecycle(.sleepRequested, observation: result.1) }
+            else { traceInternalLifecycle(.sleepRequested, observedAt: timestamp) }
+            if let self, self.child > 1, self.authorizationLock.withLock({
+                self.authorization.ready && self.lifecycle.wakeRecoveryRequired
+                    && !self.lifecycle.stopRequested && !self.lifecycle.faulted
+            }) {
+                self.applicationCallbacks?.wakeReadinessWaiting?()
+            }
             self?.stopConnectionObserver()
         }
         return true
@@ -1062,11 +1229,17 @@ final class GuardSession: @unchecked Sendable {
     private func didPrepareForSleep(accepted: Bool, acknowledged: Bool) {
         guard accepted else { return }
         powerGate.didAcknowledgeSleep(acknowledged)
-        authorizationLock.withLock { lifecycle.finishSleepPreparation(acknowledged: acknowledged) }
+        let observation = authorizationLock.withLock { () -> (UInt64, InternalSleepContext)? in
+            lifecycle.finishSleepPreparation(acknowledged: acknowledged)
+            guard disableBatchBudget != nil, let at = try? ContinuousClock.nanoseconds() else { return nil }
+            return (at, InternalSleepContext(lifecycle))
+        }
         if !acknowledged { loseProtection() }
         let timestamp = try? ContinuousClock.nanoseconds()
+        let candidate = disableBatchBudget != nil
         queue.async { [weak self] in
-            traceInternalLifecycle(.powerAcknowledged, succeeded: acknowledged, observedAt: timestamp)
+            if candidate { self?.emitCandidateLifecycle(.powerAcknowledged, observation: observation, succeeded: acknowledged) }
+            else { traceInternalLifecycle(.powerAcknowledged, succeeded: acknowledged, observedAt: timestamp) }
             self?.recoverAfterWake()
         }
     }
@@ -1075,27 +1248,31 @@ final class GuardSession: @unchecked Sendable {
         let timestamp = try? ContinuousClock.nanoseconds()
         guard powerGate.didWake() else { return }
         recoveryClock.didWake()
-        let wake = authorizationLock.withLock { () -> (UUID, Bool) in
+        let wake = authorizationLock.withLock { () -> (UUID, Bool, (UInt64, InternalSleepContext)?) in
             lifecycle.didWake()
-            if !lifecycle.normalWakeReadiness { recoveryClock.start(at: timestamp) }
+            if !lifecycle.normalWakeReadiness { wakeClock.start(at: timestamp) }
             if batchWakeEpoch == nil {
                 batchWakeAt = timestamp ?? 0
                 batchWakeEpoch = lifecycle.sleepEpoch
             }
+            let observation = disableBatchBudget != nil ? timestamp.map { ($0, InternalSleepContext(lifecycle)) } : nil
             return (lifecycle.sleepEpoch, lifecycle.wakeRecoveryRequired && !lifecycle.sleeping &&
-                    !lifecycle.faulted && !lifecycle.stopRequested)
+                    !lifecycle.faulted && !lifecycle.stopRequested, observation)
         }
         if wake.1 { enforceWakeRecoveryDeadline(epoch: wake.0) }
+        let candidate = disableBatchBudget != nil
         queue.async { [weak self] in
-            traceInternalLifecycle(.systemHasPoweredOn, observedAt: timestamp)
+            if candidate { self?.emitCandidateLifecycle(.systemHasPoweredOn, observation: wake.2) }
+            else { traceInternalLifecycle(.systemHasPoweredOn, observedAt: timestamp) }
             self?.recoverAfterWake()
         }
     }
 
     private func enforceWakeRecoveryDeadline(epoch: UUID) {
         let decision = authorizationLock.withLock {
+            let elapsed = wakeClock.elapsedNanoseconds()
             let decision = internalWakeRecoveryDeadlineDecision(
-                epoch: epoch, lifecycle: &lifecycle, elapsed: recoveryClock.elapsedNanoseconds()
+                epoch: epoch, lifecycle: &lifecycle, elapsed: elapsed
             )
             if decision == .expired { authorization.markLost() }
             return decision
@@ -1218,6 +1395,11 @@ final class GuardSession: @unchecked Sendable {
         )
     }
 
+    private func finishStop() -> Never {
+        let notified = applicationCallbacks?.stopped(authorizationLock.withLock { lifecycle.faulted })
+        exit(notified == false ? EXIT_FAILURE : EXIT_SUCCESS)
+    }
+
     private func stop() {
         reapplication.cancel()
         authorizationLock.withLock { lifecycle.requestStop() }
@@ -1226,8 +1408,7 @@ final class GuardSession: @unchecked Sendable {
         if applicationCallbacks != nil, record == nil, child == 0 {
             do {
                 if try store.load() == nil {
-                    applicationCallbacks?.stopped(authorizationLock.withLock { lifecycle.faulted })
-                    exit(EXIT_SUCCESS)
+                    finishStop()
                 }
             } catch {
                 applicationCallbacks?.status(.quitFailed)
@@ -1271,22 +1452,18 @@ final class GuardSession: @unchecked Sendable {
                 return
             }
             if child > 0, let budget = disableBatchBudget, budget.helperFaultDirectoryDescriptor != nil {
-                // Socket EOF may schedule restoration before the process-exit source runs.
-                var status: Int32 = 0
-                var exited: pid_t
-                repeat { exited = waitpid(child, &status, WNOHANG) } while exited == -1 && errno == EINTR
-                if exited == child, status == InternalDisableBatchBudget.helperFaultExitStatus << 8 {
-                    do {
+                // EOF can precede the waitable exit. Only collect its status after restoration.
+                do {
+                    if let status = try budget.helperFaultExitStatusIfObserved(child: child) {
                         guard let record, try store.load() == record else { throw RecoveryError.unfinishedTransaction }
-                        try budget.recordHelperFaultOwnerRestoration(record, exitedHelper: exited, status: status)
+                        try budget.recordHelperFaultOwnerRestoration(record, exitedHelper: child, status: status)
                         traceInternalLifecycle(.helperFaultExitObserved)
-                    } catch {
-                        print("未能保存辅助进程失效后的恢复凭证；保留已恢复记录供核验。")
                     }
+                } catch {
+                    print("未能保存辅助进程失效后的恢复凭证；保留已恢复记录供核验。")
                 }
             }
-            applicationCallbacks?.stopped(authorizationLock.withLock { lifecycle.faulted })
-            exit(EXIT_SUCCESS)
+            finishStop()
         } catch {
             if operation == .disableInternal {
                 if error as? InternalPowerGateError == .suspended {
@@ -1341,6 +1518,7 @@ final class DisplayGuard: @unchecked Sendable {
     private var lastFailureStage: String?
     private var notificationAt: UInt64?
     private var displayCallbackRegistered = false
+    private var screenWakeObserver: RecoveryScreenWakeObserver?
     private var retryScheduled = false
     private let powerGate = InternalPowerGate()
     private var powerObserver: InternalSystemPowerObserver?
@@ -1360,15 +1538,21 @@ final class DisplayGuard: @unchecked Sendable {
             if let boot = responsibility.hardwareIdentity?.bootSession { recoveryClock.setBootSession(boot) }
             guard responsibility.baseline else { throw GuardError.missingRecord }
             let observer = InternalSystemPowerObserver(
+                role: .helper,
                 prepareForSleep: { [weak self] in
                     guard let self, self.powerGate.willSleep() else { return false }
                     self.recoveryClock.willSleep()
+                    if let timestamp = try? ContinuousClock.nanoseconds() {
+                        self.queue.async { traceInternalLifecycle(.sleepRequested, role: .helper, observedAt: timestamp) }
+                    }
                     return true
                 },
                 didPrepareForSleep: { [weak self] accepted, acknowledged in
                     guard let self, accepted else { return }
                     self.powerGate.didAcknowledgeSleep(acknowledged)
+                    let timestamp = try? ContinuousClock.nanoseconds()
                     self.queue.async { [weak self] in
+                        if let timestamp { traceInternalLifecycle(.powerAcknowledged, role: .helper, succeeded: acknowledged, observedAt: timestamp) }
                         guard let self, self.parentExited else { return }
                         self.attemptRecovery()
                     }
@@ -1378,7 +1562,7 @@ final class DisplayGuard: @unchecked Sendable {
                     self.recoveryClock.didWake()
                     let timestamp = try? ContinuousClock.nanoseconds()
                     self.queue.async { [weak self] in
-                        traceInternalLifecycle(.systemHasPoweredOn, role: .helper, observedAt: timestamp)
+                        if let timestamp { traceInternalLifecycle(.systemHasPoweredOn, role: .helper, observedAt: timestamp) }
                         guard let self, self.parentExited else { return }
                         self.attemptRecovery()
                     }
@@ -1405,6 +1589,9 @@ final class DisplayGuard: @unchecked Sendable {
     }
 
     func start() throws {
+        if contract.internalDisplayIdentity != nil {
+            screenWakeObserver = RecoveryScreenWakeObserver { [weak self] in self?.displayChanged() }
+        }
         try queue.sync {
         if contract.internalDisplayIdentity != nil {
             guard CGDisplayRegisterReconfigurationCallback(

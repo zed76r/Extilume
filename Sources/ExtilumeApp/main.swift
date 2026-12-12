@@ -4,7 +4,14 @@ import Foundation
 
 setlinebuf(stdout)
 
-if runApplicationAutomationIfRequested() {
+if CommandLine.arguments.dropFirst().elementsEqual(["--batch-observer-check"]) {
+    // Exercise the signed image and worker's parent check without starting any controller.
+    let parent = getppid()
+    print("ready")
+    guard readLine() == "verify", parent > 1, getppid() == parent else { exit(EXIT_FAILURE) }
+    print("verified")
+    guard readLine() == "finish", getppid() == parent else { exit(EXIT_FAILURE) }
+} else if runApplicationAutomationIfRequested() {
     // The client addresses the existing App without starting a session.
 } else if runInternalApplicationWorkerIfRequested() {
     // The private session owner runs independently of the menu process.

@@ -138,7 +138,7 @@ struct InternalApplicationGuardCallbacks: Sendable {
     let expectation: @Sendable (InternalApplicationExpectation) -> Void
     let checkAccess: @Sendable () throws -> Void
     let faulted: @Sendable () -> Void
-    let stopped: @Sendable (Bool) -> Void
+    let stopped: @Sendable (Bool) -> Bool
     var wakeReadinessWaiting: (@Sendable () -> Void)? = nil
 }
 
@@ -151,7 +151,7 @@ final class InternalApplicationWorkerState: @unchecked Sendable {
     private var channelLost = false
     private var stopRequested = false
     private var recoveryRunning = false
-    private let onFinish: @Sendable () -> Void
+    private var onFinish: (@Sendable () -> Void)?
 
     var session: GuardSession? {
         get { helperLock.withLock { storedSession } }
@@ -160,7 +160,12 @@ final class InternalApplicationWorkerState: @unchecked Sendable {
 
     var hasLostChannel: Bool { helperLock.withLock { channelLost } }
     var isStopping: Bool { helperLock.withLock { stopRequested } }
-    func beginRecovery() { helperLock.withLock { recoveryRunning = true } }
+    func beginRecovery() throws {
+        try helperLock.withLock {
+            guard !channelLost, !stopRequested else { throw GuardError.protectionLost }
+            recoveryRunning = true
+        }
+    }
 
     func requestStop() {
         helperLock.withLock { stopRequested = true }
@@ -201,7 +206,10 @@ final class InternalApplicationWorkerState: @unchecked Sendable {
             expectation: { self.send(.expectation($0)) },
             checkAccess: { try self.checkAccess(parentPID: parentPID) },
             faulted: { self.send(.faulted) },
-            stopped: { self.send(.stopped(faulted: $0)) },
+            stopped: {
+                self.send(.stopped(faulted: $0))
+                return !self.hasLostChannel
+            },
             wakeReadinessWaiting: { self.send(.wakeReadinessWaiting) }
         )
     }
@@ -213,12 +221,18 @@ final class InternalApplicationWorkerState: @unchecked Sendable {
             return true
         }
         guard first else { return }
+        // A malformed command can leave the peer connected. Never send a later success on that channel.
+        _ = shutdown(channel.descriptor, SHUT_RDWR)
         if let session { session.applicationChannelLost() }
         else if !helperLock.withLock({ recoveryRunning }) { finish() }
     }
 
     func finish() {
-        onFinish()
+        let callback = helperLock.withLock {
+            defer { onFinish = nil }
+            return onFinish
+        }
+        callback?()
     }
 
     func noteHelperStarted() {
@@ -275,7 +289,7 @@ public func runInternalApplicationWorkerIfRequested() -> Bool {
                 case .verifyRestored(let record):
                     guard !state.started else { throw GuardError.protectionLost }
                     state.started = true
-                    state.beginRecovery()
+                    try state.beginRecovery()
                     sessionQueue.async {
                         do {
                             let expectation = try InternalApplicationExpectation(record: record)
@@ -296,7 +310,7 @@ public func runInternalApplicationWorkerIfRequested() -> Bool {
                         return
                     }
                     state.started = true
-                    if recoveryOnly { state.beginRecovery() }
+                    if recoveryOnly { try state.beginRecovery() }
                     sessionQueue.async {
                         if recoveryOnly {
                             do {
@@ -367,12 +381,9 @@ public func runInternalApplicationWorkerIfRequested() -> Bool {
                     state.session?.receiveApplicationCommand(.reapply)
                 }
             } catch {
-                if let session = state.session {
-                    session.applicationChannelLost()
-                } else {
-                    state.send(.failed)
-                    state.finish()
-                }
+                // EOF remains readable. Let an in-flight recovery finish on its own queue.
+                source.cancel()
+                state.loseChannel()
             }
         }
         source.resume()
@@ -383,6 +394,7 @@ public func runInternalApplicationWorkerIfRequested() -> Bool {
         parent.cancel()
         keepAlive.invalidate()
         withExtendedLifetime((source, parent, state, keepAlive)) {}
+        if state.hasLostChannel { exit(EXIT_FAILURE) }
         return true
     } catch {
         fputs("内部会话 worker 身份核验失败。\n", stderr)

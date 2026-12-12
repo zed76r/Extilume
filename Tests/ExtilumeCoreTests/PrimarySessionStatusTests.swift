@@ -5,6 +5,7 @@ final class PrimarySessionStatusTests: XCTestCase {
     func testEveryStatusHasDistinctTextAndPermittedActions() {
         let cases: [(PrimarySessionStatus, String, Bool, Bool, Bool)] = [
             (.waiting, "等待外屏连接", false, false, true),
+            (.wakeRecovery, "正在核验唤醒后的显示配置…", false, false, true),
             (.unsupported("镜像显示"), "暂不支持：镜像显示", false, false, true),
             (.applying, "正在应用外屏主屏…", false, false, true),
             (.applied, "外屏主屏已生效", false, false, true),

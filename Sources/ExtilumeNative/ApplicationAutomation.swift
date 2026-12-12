@@ -19,6 +19,17 @@ struct ApplicationAutomationReply: Codable, Sendable {
     var physicalUnplugQuitReady: Bool? = nil
     var initialOwnerFaultQuitReady: Bool? = nil
     var wakeRestorationOwnerFaultQuitReady: Bool? = nil
+    var wakeStates: [BatchMenuState]? = nil
+    var firstBlockedState: BatchMenuState? = nil
+}
+
+struct BatchMenuState: Codable, Sendable {
+    let continuousNs: UInt64
+    let sessionState: PrimarySessionStatus
+    let selectedMode, stateMode: DisplayApplicationMode?
+    let requiresExplicitActivation: Bool?
+    let appliedCheckmark: Bool
+    let actions: [String]
 }
 
 // Apple Events retain macOS Automation consent; the receiver never launches another controller.

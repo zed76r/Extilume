@@ -6,6 +6,9 @@ enum InternalLifecycleStage: String, Encodable {
     case sleepRequested, sleepWaitFinished, powerAcknowledged, systemHasPoweredOn
     case firstConnectionInvalidation, restorationStarted, internalReadStarted, internalReadFinished
     case helperFaultExitObserved, initialOwnerFaultExitObserved, initialOwnerCompleteFaultExitObserved, wakeRestorationOwnerFaultExitObserved
+    case wakeOwnerCompleteFaultExitObserved
+    case appliedOwnerFaultExitObserved
+    case manualPauseRequested, stopRequested, stopWhileWakeWaiting, wakeReapplicationStarted
     case enableStarted, enableFinished, layoutReadStarted, layoutReadFinished
     case originsStarted, originsFinished, restorationVerified, layoutRestoreRejected, recoveryTopologyObserved
     case observerDrainStarted, observerDrainFinished, pauseVerificationStarted, pauseVerificationFinished
@@ -74,6 +77,23 @@ struct InternalRecoveryTopologyContext: Encodable, Equatable {
     }
 }
 
+struct InternalSleepContext: Encodable, Equatable, Sendable {
+    let cycle: UInt64
+    let paused, resumeAfterWake, stopRequested, faulted, sleeping, preparingForSleep, wakeRecoveryRequired, normalWakeReadiness: Bool
+
+    init(_ lifecycle: InternalSessionLifecycle) {
+        cycle = lifecycle.cycle
+        paused = lifecycle.paused
+        resumeAfterWake = lifecycle.resumeAfterWake
+        stopRequested = lifecycle.stopRequested
+        faulted = lifecycle.faulted
+        sleeping = lifecycle.sleeping
+        preparingForSleep = lifecycle.preparingForSleep
+        wakeRecoveryRequired = lifecycle.wakeRecoveryRequired
+        normalWakeReadiness = lifecycle.normalWakeReadiness
+    }
+}
+
 private struct InternalLifecycleMarker: Encodable {
     let type = "internal-lifecycle"
     let clock = "mach_continuous_time/ns"
@@ -91,6 +111,7 @@ private struct InternalLifecycleMarker: Encodable {
     let invalidationSource: ConnectionInvalidationSource?
     let recoveryLayout: InternalRecoveryLayoutContext?
     let recoveryTopology: InternalRecoveryTopologyContext?
+    let sleepContext: InternalSleepContext?
 }
 
 func internalLifecycleMarker(
@@ -101,7 +122,7 @@ func internalLifecycleMarker(
     candidateFailure: InternalDisplayCandidateFailure? = nil, isNumericHint: Bool? = nil,
     operation: InternalDisplayOperation? = nil, invalidationSource: ConnectionInvalidationSource? = nil,
     recoveryLayout: InternalRecoveryLayoutContext? = nil,
-    recoveryTopology: InternalRecoveryTopologyContext? = nil
+    recoveryTopology: InternalRecoveryTopologyContext? = nil, sleepContext: InternalSleepContext? = nil
 ) throws -> String {
     String(decoding: try JSONEncoder().encode(InternalLifecycleMarker(
         role: role, stage: stage, continuousNs: timestamp, mainThread: mainThread,
@@ -109,7 +130,7 @@ func internalLifecycleMarker(
         cgErrorCode: cgError?.rawValue, failureCode: error.map(snapshotWitnessFailureCode),
         identityFailure: identityFailure, candidateFailure: candidateFailure, isNumericHint: isNumericHint,
         operation: operation, invalidationSource: invalidationSource,
-        recoveryLayout: recoveryLayout, recoveryTopology: recoveryTopology
+        recoveryLayout: recoveryLayout, recoveryTopology: recoveryTopology, sleepContext: sleepContext
     )), as: UTF8.self)
 }
 
@@ -121,7 +142,7 @@ func traceInternalLifecycle(
     candidateFailure: InternalDisplayCandidateFailure? = nil, isNumericHint: Bool? = nil,
     operation: InternalDisplayOperation? = nil, invalidationSource: ConnectionInvalidationSource? = nil,
     recoveryLayout: InternalRecoveryLayoutContext? = nil,
-    recoveryTopology: InternalRecoveryTopologyContext? = nil
+    recoveryTopology: InternalRecoveryTopologyContext? = nil, sleepContext: InternalSleepContext? = nil
 ) {
     do {
         let timestamp = try observedAt ?? ContinuousClock.nanoseconds()
@@ -130,7 +151,8 @@ func traceInternalLifecycle(
                                          cgError: cgError, error: error, identityFailure: identityFailure,
                                          candidateFailure: candidateFailure, isNumericHint: isNumericHint,
                                          operation: operation, invalidationSource: invalidationSource,
-                                         recoveryLayout: recoveryLayout, recoveryTopology: recoveryTopology))
+                                         recoveryLayout: recoveryLayout, recoveryTopology: recoveryTopology,
+                                         sleepContext: sleepContext))
     } catch {
         print("内屏生命周期计时不可用；不能据此判定恢复时限通过。")
     }

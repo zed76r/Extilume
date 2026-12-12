@@ -1,6 +1,14 @@
 import ExtilumeCore
 import Foundation
 
+enum WakeExternalMismatch: String, Error {
+    case displaySet = "wake-display-set"
+    case identity = "wake-external-identity"
+    case inactive = "wake-external-inactive"
+    case mode = "wake-external-mode"
+    case layout = "wake-external-layout"
+}
+
 // Only a previously confirmed, write-free C can authorize read-only wake waiting.
 struct InternalWakeTopologyReadiness {
     let record: RecoveryRecord
@@ -21,7 +29,8 @@ struct InternalWakeTopologyReadiness {
         self.snapshot = snapshot
     }
 
-    func isWaiting(current: Snapshot, internalState: InternalDisplayState, record: RecoveryRecord) throws -> Bool {
+    func isWaiting(current: Snapshot, internalState: InternalDisplayState, record: RecoveryRecord,
+                   pausedReadiness: Bool = false) throws -> Bool {
         guard record == self.record, let responsibility = record.internalDisplay,
               internalState.matches(identity: responsibility.identity, hardwareIdentity: responsibility.hardwareIdentity),
               internalState.isEnabled else { throw RecoveryError.identityConflict }
@@ -33,8 +42,17 @@ struct InternalWakeTopologyReadiness {
         }
         if current.displays.count == 1 { return true }
         guard current.displays.count == snapshot.displays.count,
-              current.displays.allSatisfy({ snapshot.displays.contains($0) }),
-              try current.layout() == record.baseline else { throw RecoveryError.unresolvedSource }
+              let external = current.displays.first(where: { $0.identity != .builtIn }),
+              let original = snapshot.displays.first(where: { $0.identity == .physical }) else {
+            throw WakeExternalMismatch.displaySet
+        }
+        guard external.identity == .physical, external.identityUUID == original.identityUUID,
+              external.id == original.id else { throw WakeExternalMismatch.identity }
+        // 同一外屏重新协商期间只等待，绝不采纳中间模式或坐标。
+        if pausedReadiness, !external.isMirrored, !external.isMain, external != original { return true }
+        guard external.isOnline, external.isActive else { throw WakeExternalMismatch.inactive }
+        guard external.mode == original.mode else { throw WakeExternalMismatch.mode }
+        guard external == original, try current.layout() == record.baseline else { throw WakeExternalMismatch.layout }
         return false
     }
 

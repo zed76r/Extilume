@@ -4,29 +4,58 @@ import XCTest
 
 @MainActor
 final class RecoveryConfirmationWindowTests: XCTestCase {
-    func testReadbackGateBlocksDirectActionUntilReadyAndCannotReopenAfterFinish() async {
+    func testBatchPlacementPrefersFittingExternalScreenAndRecomputesAfterDisconnect() async throws {
+        let size = NSSize(width: 480, height: 250)
+        let external = NSRect(x: -1600, y: -100, width: 1600, height: 900)
+        let builtIn = NSRect(x: 0, y: 25, width: 1200, height: 800)
+        let placement = RecoveryConfirmationWindowController.placement
+        let left = try XCTUnwrap(placement(size, [(builtIn, false), (external, true)]))
+        XCTAssertEqual(left.origin, NSPoint(x: -1040, y: 225))
+        XCTAssertTrue(left.screen.contains(NSRect(origin: left.origin, size: size)))
+        XCTAssertNil(placement(size, [(builtIn, false), (.zero, true)]))
+        XCTAssertNil(placement(size, [(builtIn, false)]))
+        XCTAssertNil(placement(size, [(external, true)]))
+        XCTAssertNil(placement(size, [(external, true), (builtIn, true)]))
+        XCTAssertNil(placement(size, [(builtIn, false), (external, true), (external, true)]))
+        XCTAssertNil(placement(size, []))
+        XCTAssertNil(placement(size, [(builtIn, false), (NSRect(x: 0, y: 0, width: 479, height: 800), true)]))
+    }
+
+    func testCancelledBatchIgnoresLatePresentationWithoutOpeningWindow() async {
+        let controller = RecoveryConfirmationWindowController(waitForReadback: true, record: { XCTFail() }, finish: {})
+        XCTAssertTrue(controller.confirmButton.keyEquivalent.isEmpty)
+        XCTAssertFalse(controller.confirmButton.acceptsFirstMouse(for: nil))
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification))
+        controller.presentBatchRecovery { XCTFail() }
+        XCTAssertNil(controller.window)
+        XCTAssertFalse(controller.confirmButton.isEnabled)
+    }
+
+    func testBatchRequiresAVisiblePanelEvenIfTheButtonWasEnabledDirectly() async throws {
         var calls = 0
         var finishes = 0
         let controller = RecoveryConfirmationWindowController(waitForReadback: true, record: { calls += 1 }, finish: { finishes += 1 })
         XCTAssertFalse(controller.confirmButton.isEnabled)
+        controller.showWindow(nil)
+        XCTAssertNil(controller.window)
+        controller.confirmButton.isEnabled = true
+        XCTAssertTrue(controller.confirmButton.acceptsFirstMouse(for: nil))
         _ = controller.perform(NSSelectorFromString("confirmRecovery"))
         XCTAssertEqual(calls, 0)
-        controller.recoveryReadbackCompleted()
-        XCTAssertTrue(controller.confirmButton.isEnabled)
+        controller.loadWindow()
+        let panel = try XCTUnwrap(controller.window as? NSPanel)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(panel.becomesKeyOnlyIfNeeded)
+        XCTAssertEqual(panel.level, .floating)
+        XCTAssertNil(panel.defaultButtonCell)
         _ = controller.perform(NSSelectorFromString("confirmRecovery"))
-        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(calls, 0)
+        controller.endButton.performClick(nil)
+        controller.presentBatchRecovery { XCTFail() }
         XCTAssertEqual(finishes, 1)
-        controller.recoveryReadbackCompleted()
         XCTAssertFalse(controller.confirmButton.isEnabled)
-        _ = controller.perform(NSSelectorFromString("confirmRecovery"))
-        XCTAssertEqual(calls, 1)
-
-        let cancelled = RecoveryConfirmationWindowController(waitForReadback: true, record: { calls += 1 }, finish: {})
-        cancelled.endButton.performClick(nil)
-        cancelled.recoveryReadbackCompleted()
-        _ = cancelled.perform(NSSelectorFromString("confirmRecovery"))
-        XCTAssertFalse(cancelled.confirmButton.isEnabled)
-        XCTAssertEqual(calls, 1)
+        XCTAssertFalse(controller.recorded)
     }
 
     func testLoadingDoesNotRecordOrProvideDefaultConfirmation() async throws {

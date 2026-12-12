@@ -2,7 +2,7 @@
 
 Extilume 是一个 macOS 菜单栏显示器工具，提供“外屏主屏”和“仅外屏（停用内屏）”两种模式，并在切回或退出时恢复本应用负责的显示配置。
 
-首个 beta 版本为 **0.1.0-beta.1**，见[beta说明](docs/releases/0.1.0-beta.1.md)。仅外屏已完成本机基础功能及App主体验收，正式日用准入仍保留独立联合验收门槛；外屏主屏的既有验收见[本机矩阵](docs/menu-bar-primary-acceptance.md)。
+首个 beta 版本为 **0.1.0-beta.1**，见[beta说明](docs/releases/0.1.0-beta.1.md)。仅外屏已完成本机基础功能及App主体验收，允许日用，[故障与睡眠联合验收](docs/internal-display-recovery-acceptance.md)仍有未验项；外屏主屏的既有验收见[本机矩阵](docs/menu-bar-primary-acceptance.md)。
 
 仓库包含[双模式App说明](docs/internal-display-app.md)、[图标资产](assets/branding/)、[OpenSpec规格](openspec/specs/)和[默认只读的本机验证入口](docs/local-display-verification.md)。开发过程日志和逐次实验记录保留在本地，不纳入Git。
 

@@ -1,5 +1,6 @@
 public enum PrimarySessionStatus: Codable, Sendable, Equatable {
     case waiting
+    case wakeRecovery
     case unsupported(String)
     case applying
     case applied
@@ -16,6 +17,7 @@ public enum PrimarySessionStatus: Codable, Sendable, Equatable {
     public var text: String {
         switch self {
         case .waiting: "等待外屏连接"
+        case .wakeRecovery: "正在核验唤醒后的显示配置…"
         case .unsupported(let reason): "暂不支持：\(reason)"
         case .applying: "正在应用外屏主屏…"
         case .applied: "外屏主屏已生效"
@@ -32,6 +34,11 @@ public enum PrimarySessionStatus: Codable, Sendable, Equatable {
     }
 
     public var canRetryApplication: Bool { self == .applicationFailedRestored || self == .manualConfiguration }
+
+    public var canSelectMode: Bool {
+        !needsRecovery && self != .wakeRecovery && self != .applying
+            && self != .restoringAndQuitting && self != .manualConfigurationForQuit
+    }
 
     public var canRetryRecovery: Bool {
         switch self {

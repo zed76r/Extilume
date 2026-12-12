@@ -1,10 +1,14 @@
+import ExtilumeCore
+import Foundation
 import XCTest
 @testable import ExtilumeNative
 
 final class InternalSessionLifecycleTests: XCTestCase {
     func testSleepAcknowledgementDoesNotRequireOrClaimRestoration() throws {
         var state = InternalSessionLifecycle()
+        XCTAssertEqual(state.verifiedApplicationStatus, .applied)
         XCTAssertTrue(state.willSleep())
+        XCTAssertNil(state.verifiedApplicationStatus)
         state.finishSleepPreparation(acknowledged: true)
         XCTAssertFalse(state.faulted)
         XCTAssertFalse(state.paused)
@@ -12,19 +16,26 @@ final class InternalSessionLifecycleTests: XCTestCase {
         XCTAssertFalse(state.permitsControls)
         state.didWake()
         XCTAssertTrue(state.shouldRecoverAfterWake)
+        XCTAssertNil(state.verifiedApplicationStatus)
         XCTAssertFalse(state.shouldResumeAfterWake)
         state.didRestore()
+        XCTAssertEqual(state.verifiedApplicationStatus, .manualConfiguration)
         XCTAssertTrue(state.shouldResumeAfterWake)
         try state.beginReapplication()
         XCTAssertFalse(state.paused)
+        state.fail()
+        XCTAssertNil(state.verifiedApplicationStatus)
     }
 
     func testEarlyWakeAndDuplicateSleepWaitForAllAcksAndFreshRecovery() {
         var state = InternalSessionLifecycle()
+        XCTAssertEqual(state.cycle, 0)
         state.willSleep()
+        XCTAssertEqual(state.cycle, 1)
         let epoch = state.sleepEpoch
         state.willSleep()
         XCTAssertEqual(state.sleepEpoch, epoch)
+        XCTAssertEqual(state.cycle, 1)
         state.didWake()
         state.didRestore()
         XCTAssertFalse(state.paused)
@@ -37,6 +48,7 @@ final class InternalSessionLifecycleTests: XCTestCase {
         XCTAssertTrue(state.shouldResumeAfterWake)
         state.willSleep()
         XCTAssertNotEqual(state.sleepEpoch, epoch)
+        XCTAssertEqual(state.cycle, 2)
         XCTAssertFalse(state.shouldResumeAfterWake)
     }
 
@@ -44,11 +56,38 @@ final class InternalSessionLifecycleTests: XCTestCase {
         for restoredBeforeSleep in [true, false] {
             var state = InternalSessionLifecycle()
             state.requestPause()
-            if restoredBeforeSleep { state.didRestore() }
+            if restoredBeforeSleep { state.didRestore(writeFreeConfigurationConfirmed: true) }
             state.willSleep()
             state.finishSleepPreparation(acknowledged: true)
             state.didWake()
+            XCTAssertEqual(state.canCheckWakeTopology, restoredBeforeSleep)
+            XCTAssertFalse(state.normalWakeReadiness)
+            XCTAssertFalse(state.permitsControls)
+            let pending = GuardError.externalTopologyPending
+            XCTAssertEqual(internalWakeInformationRetryDelay(error: pending, elapsed: 59_900_000_000, lifecycle: state),
+                           restoredBeforeSleep ? 0.1 : nil)
+            XCTAssertEqual(internalWakeInformationRetryDelay(error: pending, elapsed: 10_000_000_000, lifecycle: state),
+                           restoredBeforeSleep ? 1 : nil)
+            XCTAssertNil(internalWakeInformationRetryDelay(error: pending, elapsed: 60_000_000_000, lifecycle: state))
+            var expiring = state
+            let epoch = expiring.sleepEpoch
+            if restoredBeforeSleep {
+                XCTAssertEqual(internalWakeRecoveryDeadlineDecision(epoch: epoch, lifecycle: &expiring,
+                    elapsed: 10_000_000_000), .wait(50))
+            }
+            XCTAssertEqual(internalWakeRecoveryDeadlineDecision(epoch: epoch, lifecycle: &expiring,
+                elapsed: restoredBeforeSleep ? 60_000_000_000 : 10_000_000_000), .expired)
+            XCTAssertNil(internalWakeInformationRetryDelay(error: RecoveryError.unresolvedSource, elapsed: 0, lifecycle: state))
+            XCTAssertNil(internalWakeInformationRetryDelay(error: SnapshotWitnessError.internalInformationUnavailable,
+                                                           elapsed: 0, lifecycle: state))
+            var stopped = state
+            stopped.requestStop()
+            XCTAssertFalse(stopped.canCheckWakeTopology)
+            var failed = state
+            failed.fail()
+            XCTAssertFalse(failed.canCheckWakeTopology)
             state.didRestore()
+            XCTAssertFalse(state.canCheckWakeTopology)
             XCTAssertTrue(state.paused)
             XCTAssertFalse(state.shouldResumeAfterWake)
         }
@@ -390,6 +429,9 @@ final class InternalSessionLifecycleTests: XCTestCase {
             state.finishSleepPreparation(acknowledged: true)
             state.didWake()
             XCTAssertTrue(state.normalWakeReadiness)
+            XCTAssertTrue(state.stoppedWhileWaiting(observedEpoch: state.sleepEpoch))
+            XCTAssertFalse(state.stoppedWhileWaiting(observedEpoch: nil))
+            XCTAssertFalse(state.stoppedWhileWaiting(observedEpoch: UUID()))
             if action == 0 {
                 XCTAssertTrue(state.requestPause())
                 XCTAssertFalse(state.wakeRecoveryRequired)
@@ -402,6 +444,7 @@ final class InternalSessionLifecycleTests: XCTestCase {
                 state.fail()
             }
             XCTAssertFalse(state.normalWakeReadiness)
+            XCTAssertFalse(state.stoppedWhileWaiting(observedEpoch: state.sleepEpoch))
             XCTAssertFalse(state.shouldResumeAfterWake)
             XCTAssertNil(internalWakeInformationRetryDelay(
                 error: GuardError.externalTopologyPending, elapsed: nil, lifecycle: state
@@ -415,6 +458,36 @@ final class InternalSessionLifecycleTests: XCTestCase {
                 XCTAssertTrue(state.normalWakeReadiness)
             }
         }
+    }
+
+    func testWakeWaitingStopCancellationRequiresExactEpochAndNoFault() {
+        var state = InternalSessionLifecycle()
+        state.didConfirmUserConfiguration(writeFreeConfigurationConfirmed: true)
+        state.willSleep()
+        state.finishSleepPreparation(acknowledged: true)
+        state.didWake()
+        let epoch = state.sleepEpoch
+        let suspended = InternalPowerGateError.suspended
+        func cancelled(_ lifecycle: InternalSessionLifecycle, normal: Bool = true, checking: Bool = true,
+                       error: Error = InternalPowerGateError.suspended, epoch: UUID, waiting: UUID?) -> Bool {
+            internalWakeWaitingStopIsCancellation(normalReadiness: normal, checkingWakeTopology: checking,
+                error: error, epoch: epoch, waitingStopEpoch: waiting, lifecycle: lifecycle)
+        }
+        XCTAssertFalse(cancelled(state, epoch: epoch, waiting: epoch))
+        XCTAssertFalse(cancelled(state, error: GuardError.externalTopologyPending, epoch: epoch, waiting: epoch))
+        state.requestStop()
+        XCTAssertTrue(cancelled(state, error: suspended, epoch: epoch, waiting: epoch))
+        XCTAssertTrue(cancelled(state, error: GuardError.externalTopologyPending, epoch: epoch, waiting: epoch))
+        XCTAssertFalse(cancelled(state, error: GuardError.externalTopologyPending, epoch: epoch, waiting: UUID()))
+        XCTAssertFalse(cancelled(state, normal: false, epoch: epoch, waiting: epoch))
+        XCTAssertFalse(cancelled(state, checking: false, epoch: epoch, waiting: epoch))
+        XCTAssertFalse(cancelled(state, error: GuardError.identity, epoch: epoch, waiting: epoch))
+        XCTAssertFalse(cancelled(state, epoch: epoch, waiting: nil))
+        XCTAssertFalse(cancelled(state, epoch: epoch, waiting: UUID()))
+        XCTAssertFalse(cancelled(state, epoch: UUID(), waiting: epoch))
+        state.fail()
+        XCTAssertFalse(cancelled(state, epoch: epoch, waiting: epoch))
+        XCTAssertFalse(cancelled(state, error: GuardError.externalTopologyPending, epoch: epoch, waiting: epoch))
     }
 
     func testNormalWakeEpochDoesNotReuseOldCallbacks() {

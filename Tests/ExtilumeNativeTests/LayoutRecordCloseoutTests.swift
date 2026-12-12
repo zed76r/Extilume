@@ -42,8 +42,8 @@ final class LayoutRecordCloseoutTests: XCTestCase {
     }
 
     func testStableHelperCloseoutRetainsRecordWhenAuthorizationOrObservationsFail() throws {
-        for variant in 0..<5 {
-            try withStableHelperFixture(approved: variant != 0) { bundle, directory, original in
+        for variant in 0..<9 {
+            try withStableHelperFixture(approved: variant != 0, variant: variant) { bundle, directory, original in
                 var snapshots = 0
                 XCTAssertThrowsError(try self.runStableHelperCloseout(bundle, readSnapshot: {
                     snapshots += 1
@@ -76,7 +76,7 @@ final class LayoutRecordCloseoutTests: XCTestCase {
             })
     }
 
-    private func withStableHelperFixture(approved: Bool = true,
+    private func withStableHelperFixture(approved: Bool = true, variant: Int = 0,
         _ body: (LayoutCloseoutDirectory, URL, Data) throws -> Void
     ) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -102,7 +102,11 @@ final class LayoutRecordCloseoutTests: XCTestCase {
         ]))
         try bundle.write("result.json", data: JSONSerialization.data(withJSONObject: [
             "scope": scope, "faultObservationVerified": true, "faultSoftwareRestorationVerified": true,
-            "faultPhysicalEndpointVerified": true, "nativeDisableObserved": 1
+            "faultPhysicalEndpointVerified": true, "nativeDisableObserved": 1,
+            "confirmationOutcome": variant == 5 ? "no-answer" : "confirmed",
+            "confirmationPresentedAtNs": time - (variant == 6 ? 6 : 4),
+            "confirmationAtNs": time - (variant == 7 ? 4 : 3),
+            "confirmedReadbackUpperNs": variant == 8 ? 6 : 9
         ]))
         try bundle.write("helper-loss-final-2.json", value: snapshot)
         let baseline = try snapshot.layout()

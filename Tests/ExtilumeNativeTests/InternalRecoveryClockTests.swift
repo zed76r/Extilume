@@ -4,6 +4,15 @@ import ExtilumeCore
 @testable import ExtilumeNative
 
 final class InternalRecoveryClockTests: XCTestCase {
+    func testConfirmationUsesOnlyTheUnexpiredRemainderOfTheOriginalWindow() {
+        XCTAssertEqual(recoveryConfirmationDeadline("readback-ready 21", now: 20), 21)
+        XCTAssertEqual(recoveryConfirmationDeadline("readback-ready 10000000020", now: 20), 10_000_000_020)
+        for line in [nil, "readback-ready", "readback-ready 020", "readback-ready +21",
+                     "readback-ready 20", "readback-ready 10000000021", "readback-ready 18446744073709551616"] {
+            XCTAssertNil(recoveryConfirmationDeadline(line, now: 20))
+        }
+    }
+
     func testSubtractsProvenSleepAndIncludesDelayAfterWake() {
         let fixture = FakeRecoveryClock()
         let clock = recoveryClock(fixture)

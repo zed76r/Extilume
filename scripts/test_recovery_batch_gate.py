@@ -71,6 +71,21 @@ class StableHelperLossTests(unittest.TestCase):
         self.assertTrue(G.stable_helper_loss_displays(self.expected, self.hardware,
                                                      dict(displays=[visible, *self.snapshot['displays']]), self.reply))
 
+    def test_zero_reported_uuid_requires_absent_offline_original_panel(self):
+        state = dict(self.state, isOnline=False, reportedIdentityUUID=str(uuid.UUID(int=0)))
+        def check(snapshot, **changes):
+            return G.stable_helper_loss_displays(self.expected, self.hardware, snapshot,
+                                                 dict(state={'_0': dict(state, **changes)}))
+        self.assertTrue(check(self.snapshot))
+        for change in (dict(isOnline=True), dict(isActive=True), dict(id=99),
+                       dict(identityUUID=str(uuid.uuid4())), dict(hardwareIdentity=dict(self.hardware, registryEntryID=2)),
+                       dict(hardwareIdentity=dict(self.hardware, bootSession=str(uuid.uuid4())))):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                check(self.snapshot, **change)
+        with self.assertRaises(RuntimeError):
+            check(dict(displays=[dict(self.inner, isActive=False, isOnline=False,
+                                      identityUUID=state['reportedIdentityUUID']), *self.snapshot['displays']]))
+
     def test_displays_reject_mismatch_and_enabled_internal(self):
         for mutate in ('external', 'mode', 'origin', 'active', 'hardware', 'identity'):
             snapshot, reply = copy.deepcopy(self.snapshot), copy.deepcopy(self.reply)
@@ -83,6 +98,12 @@ class StableHelperLossTests(unittest.TestCase):
             if mutate == 'identity': state['identityUUID'] = str(uuid.uuid4())
             with self.subTest(mutate=mutate), self.assertRaises(RuntimeError):
                 G.stable_helper_loss_displays(self.expected, self.hardware, snapshot, reply)
+
+    def test_offline_internal_cannot_be_active_with_nonzero_reported_identity(self):
+        state = dict(self.state, isOnline=False, isActive=True)
+        with self.assertRaisesRegex(RuntimeError, 'invalid-helper-loss-displays'):
+            G.stable_helper_loss_displays(self.expected, self.hardware, self.snapshot,
+                                         dict(state={'_0': state}))
 
 
 class OwnerNativeStopTests(unittest.TestCase):
@@ -386,7 +407,8 @@ class BatchGateTests(unittest.TestCase):
             self.gate.bind_registered_process('owner')
 
     def test_native_fault_code_is_persisted_before_rejection(self):
-        for code in ('guard-access-denied', 'identity-conflict', 'witness-timeout'):
+        for code in ('guard-access-denied', 'identity-conflict', 'witness-timeout', 'wake-display-set',
+                     'wake-external-identity', 'wake-external-inactive', 'wake-external-mode', 'wake-external-layout'):
             with self.subTest(code=code):
                 event = dict(type='internal-lifecycle', clock='mach_continuous_time/ns', role='controller',
                              stage='wakeTopologyRejected', continuousNs=0, failureCode=code)
@@ -1501,6 +1523,41 @@ class LifecyclePipeTests(unittest.TestCase):
 
 
 class KernelIdentityTests(unittest.TestCase):
+    def test_exited_process_path_race_requires_absent_or_same_zombie(self):
+        identity = dict(pid=10, uid=501, parentPID=9, startSeconds=10, startMicroseconds=1)
+        binding = dict(identity, executable='/fixture')
+        live = SimpleNamespace(**identity, status=2)
+        zombie = SimpleNamespace(**dict(identity, parentPID=1), status=5)
+        with patch.object(G, '_query_process_info', return_value=live), \
+             patch.object(G.D.Mac, 'pid_path', return_value='/fixture'):
+            self.assertFalse(G.process_has_exited(binding))
+        for after in (None, zombie):
+            with self.subTest(after=after), patch.object(G, '_query_process_info', side_effect=[live, after]), \
+                 patch.object(G.D.Mac, 'pid_path', return_value=None):
+                self.assertTrue(G.process_has_exited(binding))
+        for changed in (dict(pid=11), dict(uid=502), dict(startSeconds=11), dict(startMicroseconds=2)):
+            after = SimpleNamespace(**dict(identity, **changed), status=5)
+            with self.subTest(changed=changed), patch.object(G, '_query_process_info', side_effect=[live, after]), \
+                 patch.object(G.D.Mac, 'pid_path', return_value=None):
+                with self.assertRaisesRegex(RuntimeError, 'process-reused-or-changed'):
+                    G.process_has_exited(binding)
+        with patch.object(G, '_query_process_info', side_effect=[live, live]), \
+             patch.object(G.D.Mac, 'pid_path', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'role-image-mismatch'):
+                G.process_has_exited(binding)
+        with patch.object(G, '_query_process_info', return_value=live), \
+             patch.object(G.D.Mac, 'pid_path', return_value='/different'):
+            with self.assertRaisesRegex(RuntimeError, 'role-image-mismatch'):
+                G.process_has_exited(binding)
+        with patch.object(G, '_query_process_info', return_value=live), \
+             patch.object(G.D.Mac, 'pid_path', side_effect=OSError('unavailable')):
+            with self.assertRaises(OSError):
+                G.process_has_exited(binding)
+        with patch.object(G, '_query_process_info', side_effect=[live, RuntimeError('process-info-unavailable')]), \
+             patch.object(G.D.Mac, 'pid_path', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'process-info-unavailable'):
+                G.process_has_exited(binding)
+
     def test_known_read_only_witness_can_exit_during_second_sample(self):
         identity = dict(pid=10, uid=os.getuid(), parentPID=9, startSeconds=10, startMicroseconds=1)
         witness = dict(identity, executable='/fixture')

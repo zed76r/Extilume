@@ -73,6 +73,38 @@ final class InternalApplicationFinalizationTests: XCTestCase {
         }
     }
 
+    func testChannelLossRejectsNewWorkButLetsStartedRecoveryFinish() throws {
+        for recovering in [false, true] {
+            let (worker, app) = try GuardChannel.pair()
+            let exits = Counter()
+            let state = InternalApplicationWorkerState(channel: worker, onFinish: { exits.increment() })
+            if recovering { try state.beginRecovery() }
+            state.loseChannel()
+            state.loseChannel()
+            XCTAssertTrue(try app.peerClosed())
+            XCTAssertFalse(state.callbacks(parentPID: getppid()).stopped(false))
+            XCTAssertThrowsError(try state.checkAccess(parentPID: getppid()))
+            XCTAssertThrowsError(try state.beginRecovery())
+            if recovering {
+                state.requestStop()
+                XCTAssertEqual(exits.value, 0)
+                state.finish()
+            }
+            XCTAssertEqual(exits.value, 1)
+        }
+    }
+
+    func testLostStopReplyOnlyFinishesIdleWorkerOnce() throws {
+        let (worker, app) = try GuardChannel.pair()
+        let exits = Counter()
+        let state = InternalApplicationWorkerState(channel: worker, onFinish: { exits.increment() })
+        XCTAssertEqual(shutdown(app.descriptor, SHUT_RDWR), 0)
+        state.requestStop()
+        XCTAssertTrue(state.hasLostChannel)
+        XCTAssertEqual(exits.value, 1)
+        XCTAssertThrowsError(try state.beginRecovery())
+    }
+
     private final class Counter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0

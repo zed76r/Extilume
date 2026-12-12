@@ -119,9 +119,7 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
 
     private func selectMode(_ mode: DisplayApplicationMode, inputSelection: ExternalAutomaticInputSession?) {
         guard availableModes.contains(mode) else { return }
-        guard !transitionPending, !quitPending, !actionPending, !status.needsRecovery,
-              status != .applying, status != .restoringAndQuitting,
-              status != .manualConfigurationForQuit else { return }
+        guard !transitionPending, !quitPending, !actionPending, status.canSelectMode else { return }
         inputSettings.cancelInputDetection()
         if selectedMode == mode, activeMode == mode, ownerStatus == .applied, !ownerRetiring {
             publish(status)
@@ -324,6 +322,8 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
                     guard let self, self.generation == run, !self.transitionPending else { return }
                     self.actionPending = false
                     self.ownerStatus = value
+                    // Recovery verifies the record. Only the old owner's quit can clear it before a new disable.
+                    if mode == .externalOnly, value == .applicationFailedRestored { self.ownerRetiring = true }
                     if mode == .internalOnly, value == .manualConfiguration,
                        !self.clearExternalHandoffRequest() { return }
                     self.publish(value == .quitFailed && self.handoffRecoveryPending ? .recoveryIncomplete : value)
@@ -414,8 +414,7 @@ extension DisplayModeCoordinator: ExternalDisplayInputSourcesSelecting {
     private var permitsInputAction: Bool {
         availableModes.contains(.internalOnly) && inputSettings.permitsExplicitInputSelection
             && !transitionPending && !quitPending && !actionPending
-            && !conflictingResponsibilities && !status.needsRecovery && status != .applying
-            && status != .restoringAndQuitting && status != .manualConfigurationForQuit
+            && !conflictingResponsibilities && status.canSelectMode
     }
     var canDetectInputSources: Bool { permitsInputAction && !detectingInputSources }
     var canSelectDetectedInput: Bool { permitsInputAction && !detectedInputOptions.isEmpty }

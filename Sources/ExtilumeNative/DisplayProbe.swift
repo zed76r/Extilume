@@ -157,6 +157,7 @@ private enum ProbeError: Error, CustomStringConvertible {
 
 // 仅输出固定分类，不插入底层错误描述或设备身份。
 func snapshotWitnessFailureCode(_ error: Error) -> String {
+    if let mismatch = error as? WakeExternalMismatch { return mismatch.rawValue }
     if error is ExternalConnectionRecoveryError { return "connection-confirmation-required" }
     if let error = error as? DisplayEnableTransactionError {
         switch error {
@@ -585,14 +586,46 @@ private func recordRecoveryConfirmation(to path: String) throws -> Bool {
     return controller.recorded
 }
 
+func recoveryConfirmationDeadline(_ line: String?, now: UInt64) -> UInt64? {
+    let prefix = "readback-ready "
+    guard let line, line.hasPrefix(prefix), let deadline = UInt64(line.dropFirst(prefix.count)),
+          line == prefix + String(deadline), deadline > now, deadline - now <= 10_000_000_000 else { return nil }
+    return deadline
+}
+
+private func readRecoveryConfirmationCommand() -> String? {
+    var bytes: [UInt8] = []
+    var byte: UInt8 = 0
+    var terminated = false
+    while bytes.count <= 35 {
+        let count = read(STDIN_FILENO, &byte, 1)
+        if count < 0 && errno == EINTR { continue }
+        guard count == 1 else { break }
+        if byte == 10 { terminated = true; break }
+        bytes.append(byte)
+    }
+    return terminated ? String(bytes: bytes, encoding: .utf8) : nil
+}
+
 @MainActor
 private func confirmBatchRecovery() throws {
     let application = NSApplication.shared
     guard application.activationPolicy() == .accessory || application.setActivationPolicy(.accessory) else {
         throw ProbeError.eventLoopUnavailable
     }
-    func emit(_ event: String) throws {
+    @MainActor final class ConfirmationState: NSObject, NSApplicationDelegate {
+        var failed = false
+        var deadline: UInt64?
+        var onLaunch: (() -> Void)?
+        func applicationDidFinishLaunching(_ notification: Notification) {
+            onLaunch?()
+            onLaunch = nil
+        }
+    }
+    let state = ConfirmationState()
+    let emit: @MainActor @Sendable (String) throws -> Void = { event in
         let timestamp = try ContinuousClock.nanoseconds()
+        if let deadline = state.deadline, timestamp >= deadline { throw ProbeError.eventLoopUnavailable }
         let line = "{\"event\":\"\(event)\",\"clock\":\"mach_continuous_time/ns\",\"continuousNs\":\(timestamp)}\n"
         guard fputs(line, stdout) >= 0, fflush(stdout) == 0 else { throw ProbeError.eventLoopUnavailable }
     }
@@ -604,38 +637,35 @@ private func confirmBatchRecovery() throws {
             application.postEvent(event, atStart: false)
         }
     }
-    @MainActor final class ConfirmationState {
-        var failed = false
-        var readbackReady = false
-    }
-    let state = ConfirmationState()
     let controller = RecoveryConfirmationWindowController(waitForReadback: true, record: {
         do { try emit("confirmed") }
         catch { state.failed = true; stop(); throw error }
     }, finish: { stop() })
-    controller.showWindow(nil)
-    application.activate(ignoringOtherApps: true)
-    try emit("ready")
-    DispatchQueue.global().async {
-        var bytes: [UInt8] = []
-        var byte: UInt8 = 0
-        var terminated = false
-        while bytes.count <= 32 {
-            let count = read(STDIN_FILENO, &byte, 1)
-            if count < 0 && errno == EINTR { continue }
-            guard count == 1 else { break }
-            if byte == 10 { terminated = true; break }
-            bytes.append(byte)
-        }
-        let line = terminated ? String(bytes: bytes, encoding: .utf8) : nil
-        DispatchQueue.main.async {
-            guard line == "readback-ready" else { state.failed = true; stop(); return }
-            state.readbackReady = true
-            controller.recoveryReadbackCompleted()
+    // Don't announce readiness while AppKit is still choosing its initial key window.
+    state.onLaunch = {
+        do { try emit("ready") }
+        catch { state.failed = true; stop(); return }
+        DispatchQueue.global().async {
+            let line = readRecoveryConfirmationCommand()
+            DispatchQueue.main.async {
+                guard let now = try? ContinuousClock.nanoseconds(),
+                      let deadline = recoveryConfirmationDeadline(line, now: now) else {
+                    state.failed = true
+                    stop()
+                    return
+                }
+                state.deadline = deadline
+                DispatchQueue.main.asyncAfter(deadline: .now() + .nanoseconds(Int(deadline - now))) {
+                    state.failed = true
+                    stop()
+                }
+                controller.presentBatchRecovery { try emit("presented") }
+            }
         }
     }
+    application.delegate = state
     DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
-        guard !state.readbackReady else { return }
+        guard state.deadline == nil else { return }
         state.failed = true
         stop()
     }

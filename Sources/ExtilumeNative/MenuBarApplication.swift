@@ -31,12 +31,43 @@ public func runMenuBarApplication() throws {
             throw ApplicationLaunchError.invalidArguments
         }
         let preferences = try recoveryBatchLaunchPreferences(for: launchOptions.stateDirectory, defaults: defaults)
+        let batchPath = batch.path
+        let modes: [DisplayApplicationMode] = batch.allowsReturnToPrimary ? [.externalOnly, .externalPrimary] : [.externalOnly]
         controller = try DisplayModeCoordinator(directory: launchOptions.stateDirectory, preferences: preferences,
-                                               allowsAutomaticStart: false, availableModes: [.externalOnly],
-                                               factory: { _, directory, _ in
-            try InternalApplicationController(directory: directory, restorationReceipt: { record, expectation in
-                try batch.recordRestoration(record, expectation: expectation)
-            })
+                                               allowsAutomaticStart: false, availableModes: modes,
+                                               factory: { mode, directory, store in
+            switch mode {
+            case .externalOnly:
+                return try InternalApplicationController(directory: directory, restorationReceipt: { record, expectation in
+                    try batch.recordRestoration(record, expectation: expectation)
+                })
+            case .externalPrimary where batch.allowsReturnToPrimary:
+                let internalDirectory = directory.appendingPathComponent("internal-session", isDirectory: true)
+                let verifyInternalClear: @Sendable () throws -> Void = {
+                    let internalStore = try RecoveryStore(directory: internalDirectory)
+                    try internalStore.acquireExclusiveOwnership()
+                    guard try internalStore.load() == nil else { throw RecoveryError.unfinishedTransaction }
+                }
+                try batch.preparePrimaryController(verifyInternalClear: verifyInternalClear)
+                return try PrimaryController(directory: directory, recoveryStore: store, originWriter: { origins, option in
+                    if option == .forSession {
+                        try configureOrigins(origins, option: option)
+                        return
+                    }
+                    guard option == .forAppOnly else { throw InternalDisableBatchBudget.Failure.rejected }
+                    let gate = try InternalDisableBatchBudget(path: batchPath)
+                    let snapshot = { try freshSnapshot() }
+                    let internalDisplay = { (identity: UUID, id: UInt32, hardware: InternalDisplayHardwareIdentity) in
+                        try freshInternalDisplay(identity: identity, numericIDHint: id, hardwareIdentity: hardware)
+                    }
+                    try gate.consumePrimaryWrite(origins, verifyInternalClear: verifyInternalClear, snapshotReader: snapshot, internalReader: internalDisplay)
+                    try configureOrigins(origins, option: option, validateBeforeCommit: {
+                        try gate.validatePrimaryWrite(origins, consumed: true, verifyInternalClear: verifyInternalClear, snapshotReader: snapshot, internalReader: internalDisplay)
+                    })
+                })
+            default:
+                throw InternalDisableBatchBudget.Failure.rejected
+            }
         })
     } else if launchOptions.verifiesExternalHandoff {
         let launchPreferences = try externalHandoffLaunchPreferences(for: launchOptions.stateDirectory)
@@ -76,6 +107,8 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private let controllerFactory: () throws -> any PrimaryApplicationControlling
     private let requestTermination: () -> Void
     private let batchReady: (() throws -> Void)?
+    private var wakeStates: [BatchMenuState]?
+    private var firstBlockedState: BatchMenuState?
     private let verifyStoppedHelperFault: (() throws -> Void)?
     private let consumePhysicalUnplugQuit: (() throws -> InternalDisableBatchBudget.PhysicalUnplugQuit)?
     private let verifiedQuitAction: String
@@ -272,6 +305,7 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     private func receive(_ newStatus: PrimarySessionStatus) {
         print("会话状态：\(newStatus.text)")
         guard !terminationPending || newStatus == .quitWaitingForDisplays else { return }
+        defer { if batchReady != nil { recordBatchMenuState() } }
         if connectionRecoveryRequest != nil {
             if newStatus == status {
                 render()
@@ -298,12 +332,28 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         render()
     }
 
+    // A status poll can miss both the initial loss of protection and an entire wake transition.
+    private func recordBatchMenuState() {
+        if status == .wakeRecovery, wakeStates == nil { wakeStates = [] }
+        let firstFault = status == .recoveryIncomplete && firstBlockedState == nil
+        // Four wake transitions at most. Keep an extra entry so overflow fails validation.
+        let captureWake = wakeStates.map { $0.count < 5 } ?? false
+        guard firstFault || captureWake else { return }
+        let observed: PrimarySessionStatus
+        if case .unsupported = status { observed = .unsupported("") } else { observed = status }
+        let state = BatchMenuState(continuousNs: (try? ContinuousClock.nanoseconds()) ?? 0,
+            sessionState: observed, selectedMode: modeSelector?.selectedMode, stateMode: statusMode,
+            requiresExplicitActivation: modeSelector?.requiresExplicitActivation,
+            appliedCheckmark: modeItems.contains { $0.state == .on }, actions: automationItems.map(\.0))
+        if firstFault { firstBlockedState = state }
+        if captureWake { wakeStates?.append(state) }
+    }
+
     private var modeSelector: (any DisplayModeSelecting)? { controller as? any DisplayModeSelecting }
 
     private var canSelectMode: Bool {
         controller != nil && !recoveryInProgress && !confirmationInProgress && !automationQuitScheduled && !terminationPending
-            && !status.needsRecovery && status != .applying && status != .restoringAndQuitting
-            && status != .manualConfigurationForQuit
+            && status.canSelectMode
     }
 
     private var canRestoreForConfiguration: Bool {
@@ -785,7 +835,8 @@ extension MenuBarApplicationDelegate {
                 initialOwnerFaultQuitReady: consumePhysicalUnplugQuit != nil && verifiedQuitAction == quitRestoredInitialOwnerAction
                     ? canQuitAfterPhysicalUnplug : nil,
                 wakeRestorationOwnerFaultQuitReady: consumePhysicalUnplugQuit != nil && verifiedQuitAction == quitRestoredWakeOwnerAction
-                    ? canQuitAfterPhysicalUnplug : nil)
+                    ? canQuitAfterPhysicalUnplug : nil,
+                wakeStates: wakeStates, firstBlockedState: firstBlockedState)
         }
         if let target = request.target, (try? ApplicationAutomationTarget.read(pid: getpid())) != target {
             return reply("target-mismatch")

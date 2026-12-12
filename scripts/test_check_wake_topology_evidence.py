@@ -36,6 +36,20 @@ class WakeEvidenceTests(unittest.TestCase):
         value['events'].append(event('enableStarted', 20_000_000_000))
         self.assertEqual(D.assess(value)['branchCoverage'], 'covered')
 
+    def test_only_manual_pause_accepts_late_external_readiness(self):
+        value = document()
+        value['events'][-1]['continuousNs'] = 59_000_000_100
+        with self.assertRaises(ValueError): D.assess(value)
+        value['manualPause'] = True
+        with self.assertRaises(ValueError): D.assess(value)
+        for e in value['events']:
+            e['sleepContext'] = dict(paused=True, resumeAfterWake=False, wakeRecoveryRequired=True,
+                                     stopRequested=False, faulted=False)
+        value['events'][1]['recoveryTopology']['onlineDisplayCount'] = 2
+        self.assertEqual(D.assess(value)['branchCoverage'], 'covered')
+        value['events'][-1]['continuousNs'] = 60_000_000_100
+        with self.assertRaises(ValueError): D.assess(value)
+
     def test_immediate_ready_is_not_wait_coverage(self):
         value = document(); value['events'] = value['events'][2:]
         self.assertEqual(D.assess(value)['branchCoverage'], 'not-observed')

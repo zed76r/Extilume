@@ -22,10 +22,14 @@ spec.loader.exec_module(D)
 ACTIONS = ('start', 'restore', 'confirm-user', 'sleep', 'stop')
 EXIT_ACTIONS = ('start', 'stop')
 CONFIRMED_C_EXIT_ACTIONS = ('start', 'restore', 'confirm-user', 'stop')
+PAUSED_SLEEP_ACTIONS = ('start', 'restore', 'sleep', 'stop')
+PRIMARY_RETURN_ACTIONS = ('start', 'primary', 'stop')
 ROLES = ('app', 'owner', 'helper')
 LIFECYCLE_STAGES = frozenset("""
 sleepRequested sleepWaitFinished powerAcknowledged systemHasPoweredOn firstConnectionInvalidation restorationStarted
 helperFaultExitObserved initialOwnerFaultExitObserved initialOwnerCompleteFaultExitObserved wakeRestorationOwnerFaultExitObserved
+wakeOwnerCompleteFaultExitObserved appliedOwnerFaultExitObserved
+manualPauseRequested stopRequested stopWhileWakeWaiting wakeReapplicationStarted
 internalReadStarted internalReadFinished enableStarted enableFinished layoutReadStarted layoutReadFinished
 originsStarted originsFinished restorationVerified layoutRestoreRejected recoveryTopologyObserved observerDrainStarted
 observerDrainFinished pauseVerificationStarted pauseVerificationFinished enableIdentityReadStarted enableIdentityReadFinished enablePreValidationStarted
@@ -53,6 +57,7 @@ guard-access-denied guard-unstable guard-external-topology-pending power-access-
 channel-timeout channel-closed channel-system-call channel-invalid witness-spawn witness-communication
 witness-timeout witness-invalid-state witness-unavailable witness-exit witness-cleanup
 internal-state-changed internal-information-unavailable external-state-changed unclassified
+wake-display-set wake-external-identity wake-external-inactive wake-external-mode wake-external-layout
 """.split())
 
 
@@ -134,16 +139,36 @@ def read_process_identity(pid, *, known_witness=None):
     return result
 
 
+def traced_owner_parent(owner, debugserver, read_process):
+    current = read_process(owner['pid'])
+    tracer = read_process(current['parentPID'])
+    info = _query_process_info(owner['pid'])
+    D.require(current['parentPID'] != owner['parentPID'] and info is not None and info.flags & 2
+              and tracer['parentPID'] == os.getpid() and tracer['executable'] == str(debugserver)
+              and process_key(current) == process_key(dict(owner, parentPID=tracer['pid'])),
+              'owner-complete-tracer-unbound')
+    return tracer
+
+
 def process_has_exited(binding):
     process_key(binding)
-    info = _query_process_info(binding['pid'])
-    if info is None:
+
+    def exited():
+        info = _query_process_info(binding['pid'])
+        if info is None:
+            return True
+        D.require(all(getattr(info, key) == binding[key] for key in
+                      ('pid', 'uid', 'startSeconds', 'startMicroseconds')), 'process-reused-or-changed')
+        return info.status == 5  # Never reap a child owned by the App.
+
+    if exited():
         return True
-    D.require(all(getattr(info, key) == binding[key] for key in
-                  ('pid', 'uid', 'startSeconds', 'startMicroseconds')), 'process-reused-or-changed')
-    if info.status == 5:
-        return True  # A zombie has terminated; never reap an owner/helper owned by the App.
-    D.require(D.Mac.pid_path(binding['pid']) == binding['executable'], 'role-image-mismatch')
+    path = D.Mac.pid_path(binding['pid'])
+    if path is None:
+        # The process can exit between the BSD and executable queries.
+        D.require(exited(), 'role-image-mismatch')
+        return True
+    D.require(path == binding['executable'], 'role-image-mismatch')
     return False
 
 
@@ -248,7 +273,7 @@ def record_key(record):
     return fields
 
 
-def initial_owner_applying_record(expected_C, expected_hardware, record):
+def primary_layouts(expected_C):
     displays = D.signature(expected_C)
     internal, external = displays['builtIn'], displays['physical']
     baseline = dict(main=internal['identity'], origins=[])
@@ -257,10 +282,33 @@ def initial_owner_applying_record(expected_C, expected_hardware, record):
         identity, x, y = display['identity'], display['x'], display['y']
         baseline['origins'].extend((identity, dict(x=x, y=y)))
         applied['origins'].extend((identity, dict(x=x - external['x'], y=y - external['y'])))
+    return baseline, applied
+
+
+def primary_return_record(expected_C, record, original=None):
+    baseline, target = primary_layouts(expected_C)
+    D.require(type(record.get('version')) is int and record['version'] == 2 and uuid.UUID(record['session']).int
+              and type(record.get('generation')) is int and record['generation'] == 1
+              and record.get('sourceUnresolved') is False
+              and all(record.get(k) is None for k in ('internalDisplay', 'externalDisplay', 'preDisableLayout',
+                                                     'independentGuardVerified'))
+              and D.WIRE.layout_key(record['baseline']) == D.WIRE.layout_key(baseline)
+              and D.WIRE.layout_key(record['applied']) == D.WIRE.layout_key(target), 'primary-layout-unbound')
+    if original is None:
+        D.require(record.get('phase') == 'owned' and record.get('layoutPending') is True, 'primary-not-owned')
+    else:
+        D.restored(record)
+        D.require(record_key(record) == record_key(dict(original, phase='restored', layoutPending=False)),
+                  'primary-restoration-unbound')
+
+
+def initial_owner_applying_record(expected_C, expected_hardware, record, generation=1):
+    internal = D.signature(expected_C)['builtIn']
+    baseline, applied = primary_layouts(expected_C)
     inner = record.get('internalDisplay') or {}
     D.require(type(record.get('version')) is int and record['version'] == 3
               and uuid.UUID(record['session']).int != 0 and type(record.get('generation')) is int
-              and record['generation'] == 1 and record.get('phase') == 'applying'
+              and record['generation'] == generation and record.get('phase') == 'applying'
               and record.get('layoutPending') is True and record.get('sourceUnresolved') is False
               and all(record.get(key) is None for key in ('externalDisplay', 'preDisableLayout', 'independentGuardVerified'))
               and D.WIRE.layout_key(record['baseline']) == D.WIRE.layout_key(baseline)
@@ -271,11 +319,34 @@ def initial_owner_applying_record(expected_C, expected_hardware, record):
               'initial-owner-applying-unbound')
 
 
+def wake_confirmed_record(expected_C, expected_hardware, confirmed):
+    inner = confirmed['internalDisplay']
+    D.require(type(confirmed.get('generation')) is int and confirmed['generation'] == 1
+              and confirmed.get('phase') == 'owned' and confirmed.get('layoutPending') is False
+              and inner.get('pending') is False, 'wake-owner-confirmed-record-unbound')
+    # The first disable retains the translated two-screen layout when C is restored.
+    initial_owner_applying_record(expected_C, expected_hardware, dict(confirmed, phase='applying',
+        layoutPending=True, applied=confirmed['preDisableLayout'], preDisableLayout=None,
+        internalDisplay=dict(inner, pending=True)))
+    external = D.signature(expected_C)['physical']['identity']
+    D.require(D.WIRE.layout_key(confirmed['applied']) == D.WIRE.layout_key(
+        dict(main=external, origins=[external, dict(x=0, y=0)])), 'wake-owner-confirmed-record-unbound')
+
+
+def wake_owner_applying_record(expected_C, expected_hardware, record, confirmed):
+    wake_confirmed_record(expected_C, expected_hardware, confirmed)
+    initial_owner_applying_record(expected_C, expected_hardware, record, generation=2)
+    D.require(confirmed['session'] == record['session']
+              and confirmed['internalDisplay'] == dict(record['internalDisplay'], pending=False),
+              'wake-owner-confirmed-record-unbound')
+
+
 def owner_native_stop(evidence, site):
     """Check a captured stop twice against the frozen Complete entry and exact caller."""
     branch = evidence['branch']
-    D.require(branch in ('F1', 'F4') and evidence['appSHA256'] == site['appSHA256'],
+    D.require(branch in ('F1', 'F2', 'F4') and evidence['appSHA256'] == site['appSHA256'],
               'owner-stop-image-unbound')
+    callsite = 'F4' if branch == 'F2' else branch
     app, owner, helper = (evidence['processes'][role] for role in ROLES)
     D.require(len({process_key(person) for person in (app, owner, helper)}) == 3
               and len({person['pid'] for person in (app, owner, helper)}) == 3
@@ -286,6 +357,11 @@ def owner_native_stop(evidence, site):
     expected, hardware = evidence['expectedC'], evidence['internalHardwareIdentity']
     if branch == 'F4':
         initial_owner_applying_record(expected, hardware, record)
+    elif branch == 'F2':
+        wake_owner_applying_record(expected, hardware, record, evidence['recordBeforeSleep'])
+        wake, ready, consumed = (D.CLOCK.uint(evidence[key]) for key in
+            ('wakeAtNanoseconds', 'configurationReadyAtNanoseconds', 'consumedAtNanoseconds'))
+        D.require(wake <= ready <= consumed < ready + 10 * D.NS, 'wake-owner-window-unbound')
     else:
         awake = evidence['recordAfterWake']
         stable_helper_loss_record(expected, hardware, awake)
@@ -303,7 +379,7 @@ def owner_native_stop(evidence, site):
               and checked['bodyOffset'] == site['nativeBodyOffset']
               and checked['instruction'] == site['nativeInstruction']
               and checked['callerImageUUID'] == site['arm64ImageUUID']
-              and checked['callerOffset'] == checked['unwoundCallerOffset'] == site['callerOffsets'][branch],
+              and checked['callerOffset'] == checked['unwoundCallerOffset'] == site['callerOffsets'][callsite],
               'owner-stop-position-unbound')
     dispatch = evidence['dispatchStop']
     D.require(dispatch['owner'] == owner and dispatch['bootSession'] == checked['bootSession']
@@ -313,8 +389,8 @@ def owner_native_stop(evidence, site):
               and type(dispatch['breakpointID']) is int and dispatch['breakpointID'] > 0
               and dispatch['breakpointID'] != checked['breakpointID'] and dispatch['hardwareBreakpoint'] is True
               and dispatch['imageUUID'] == site['arm64ImageUUID']
-              and dispatch['offset'] == site['callerOffsets'][branch] - 4
-              and dispatch['instruction'] == site[branch.lower() + 'DispatchInstruction']
+              and dispatch['offset'] == site['callerOffsets'][callsite] - 4
+              and dispatch['instruction'] == site[callsite.lower() + 'DispatchInstruction']
               and dispatch['destinationImageUUID'] == site['nativeImageUUID']
               and dispatch['destinationOffset'] == site['nativeEntryOffset'],
               'owner-stop-dispatch-unbound')
@@ -343,11 +419,16 @@ def stable_helper_loss_displays(expected_C, expected_hardware, snapshot, interna
               'invalid-helper-loss-displays')
     state = internal_reply.get('state', {}).get('_0', {})
     D.require(state.get('isBuiltIn') is True and type(state.get('isOnline')) is bool
-              and type(state.get('isActive')) is bool and not (state['isOnline'] and state['isActive'])
+              and state.get('isActive') is False
               and type(state.get('id')) is int and state['id'] > 0
               and str(uuid.UUID(state['identityUUID'])) == expected['builtIn']['identity']
-              and uuid.UUID(state['reportedIdentityUUID']).int != 0
               and state.get('hardwareIdentity') == expected_hardware, 'invalid-helper-loss-displays')
+    if uuid.UUID(state['reportedIdentityUUID']).int == 0:
+        # CoreDisplay can report zero for the offline panel. Require its original slot and same-boot hardware.
+        original = next(d for d in expected_C['displays'] if D.WIRE.identity_case(d['identity']) == 'builtIn')
+        D.require(not built_in and state['isOnline'] is False
+                  and type(original['id']) is int and state['id'] == original['id'] != display['id'],
+                  'invalid-helper-loss-displays')
     if built_in:
         inner = built_in[0]
         D.require(inner['id'] == state['id'] and inner['isActive'] is False
@@ -541,6 +622,49 @@ def anonymous_invalidation(event):
     return result
 
 
+def unplug_information_before_negative(events, native, started, endpoint):
+    """Supply S7 evidence only inside an independently verified F5 session."""
+    losses = [event for event in events if event.get('type') == 'connection-invalidation']
+    markers = [event for event in native if event['stage'] == 'firstConnectionInvalidation']
+    if len(losses) != 1 or len(markers) != 1:
+        return False
+    cause, marker = anonymous_invalidation(losses[0]), markers[0]
+    source = cause['source']
+    if source not in ('io-negative', 'cg-remove', 'cg-disabled'):
+        return False
+    key = 'connection' if source == 'io-negative' else 'display'
+    negative = cause.get(key, {})
+    epoch = negative.get('observerStartedAtNanoseconds')
+    recovery, observed = cause.get('recoveryStartedAtNanoseconds'), cause.get('observedAtNanoseconds')
+    arm = endpoint['faultEarliestNs']
+    if not (marker['role'] == negative.get('role') == 'controller' and marker.get('invalidationSource') == source
+            and all(type(t) is int for t in (epoch, recovery, observed))
+            and marker['continuousNs'] == recovery and negative.get('continuousNs') == observed
+            and started <= epoch < arm <= recovery <= observed <= endpoint['restorationVerifiedByNs']):
+        return False
+    if key == 'connection':
+        if negative.get('invalidated') is not True or negative.get('disposition') != 'revoked':
+            return False
+    elif negative.get('invalidationReason') != source or negative.get('scope') != 'other':
+        return False
+    for event in events:
+        if event.get('type') != 'connection-observation':
+            continue
+        info = anonymous_connection(event)
+        candidate = info['candidate']
+        if (info['role'] == 'controller' and info.get('observerStartedAtNanoseconds') == epoch
+                and epoch < info['continuousNs'] < arm and info['event'] == 'interest'
+                and info['registryScope'] in ('target', 'other') and info['disposition'] == 'informational'
+                and not info['invalidated'] and candidate['role'] == 'registeredExternal'
+                and 'service' in candidate and info.get('candidateOrdinal', 0) > 0
+                and info.get('messageClassification') == 'protectionChanged'
+                and info.get('messageType') == 0xe0115006 and info.get('messageArgument') in ('zero', 'one', 'two')
+                and (key == 'display' or (negative['candidate'] == candidate
+                     and negative.get('candidateOrdinal') == info['candidateOrdinal']))):
+            return True
+    return False
+
+
 def anonymous_recovery_boundary(event):
     D.require(event.get('type') == 'internal-lifecycle' and event.get('clock') == 'mach_continuous_time/ns'
               and type(event.get('role')) is str and event['role'] in CONNECTION_ENUMS['role']
@@ -695,11 +819,23 @@ class LifecyclePipe:
         self.fd = None
 
 
+SLEEP_FLAGS = {'paused', 'resumeAfterWake', 'stopRequested', 'faulted', 'sleeping',
+               'preparingForSleep', 'wakeRecoveryRequired', 'normalWakeReadiness'}
+
+
+def sleep_context(value):
+    D.require(isinstance(value, dict) and set(value) == SLEEP_FLAGS | {'cycle'}
+              and type(value['cycle']) is int and 0 <= value['cycle'] < 2**64
+              and all(type(value[key]) is bool for key in SLEEP_FLAGS), 'invalid-sleep-context')
+    return dict(value)
+
+
 class RecoveryBatchGate:
     def __init__(self, budget_directory, candidate, field_digest, binaries, now, read_process=None,
                  normal_wake_readiness=False, exit_only=False, confirmed_c_exit=False, stable_helper_loss=False,
                  physical_unplug=False, initial_owner_loss=False, initial_owner_complete=False,
-                 wake_restoration_owner_loss=False):
+                 wake_restoration_owner_loss=False, wake_owner_complete=False, applied_owner_loss=None,
+                 sleep_stop=None, return_to_primary=False):
         D.require(type(normal_wake_readiness) is bool, 'invalid-normal-wake-readiness')
         D.require(type(exit_only) is bool and not (exit_only and normal_wake_readiness), 'invalid-exit-only')
         D.require(type(confirmed_c_exit) is bool and not (confirmed_c_exit and (exit_only or normal_wake_readiness)),
@@ -716,6 +852,24 @@ class RecoveryBatchGate:
                   'invalid-initial-owner-complete')
         D.require(type(wake_restoration_owner_loss) is bool and (not wake_restoration_owner_loss or
                   (normal_wake_readiness and not (exit_only or confirmed_c_exit))), 'invalid-wake-restoration-owner-loss')
+        D.require(type(wake_owner_complete) is bool and (not wake_owner_complete or
+                  (normal_wake_readiness and not (exit_only or confirmed_c_exit or wake_restoration_owner_loss))),
+                  'invalid-wake-owner-complete')
+        D.require(applied_owner_loss is None or (applied_owner_loss in ('first-success', 'stable') and exit_only
+                  and not (stable_helper_loss or physical_unplug or initial_owner_loss or initial_owner_complete)),
+                  'invalid-applied-owner-loss')
+        self.applied_owner_loss = applied_owner_loss
+        D.require(sleep_stop is None or (sleep_stop in ('manual-pause', 'wake-wait') and normal_wake_readiness
+                  and not (wake_restoration_owner_loss or wake_owner_complete)), 'invalid-sleep-stop')
+        self.sleep_stop = sleep_stop
+        D.require(type(return_to_primary) is bool and (not return_to_primary or (exit_only and not (
+                  stable_helper_loss or physical_unplug or initial_owner_loss or initial_owner_complete
+                  or applied_owner_loss))), 'invalid-primary-return')
+        self.return_to_primary = return_to_primary
+        self.primary_request = None
+        self.shared_candidate = any((stable_helper_loss, physical_unplug, initial_owner_loss, initial_owner_complete,
+                                     applied_owner_loss, wake_restoration_owner_loss, wake_owner_complete,
+                                     sleep_stop, return_to_primary))
         self.normal_wake_readiness = normal_wake_readiness
         self.exit_only = exit_only
         self.confirmed_c_exit = confirmed_c_exit
@@ -724,10 +878,19 @@ class RecoveryBatchGate:
         self.initial_owner_loss = initial_owner_loss
         self.initial_owner_complete = initial_owner_complete
         self.wake_restoration_owner_loss = wake_restoration_owner_loss
+        self.wake_owner_complete = wake_owner_complete
         self.complete_fault_at = None
         self.actions = CONFIRMED_C_EXIT_ACTIONS if confirmed_c_exit else (EXIT_ACTIONS if exit_only else ACTIONS)
         if initial_owner_loss or initial_owner_complete:
             self.actions = ('start',)
+        if wake_owner_complete:
+            self.actions = ACTIONS[:-1]
+        if applied_owner_loss:
+            self.actions = ('start', 'lose-owner')
+        if sleep_stop == 'manual-pause':
+            self.actions = PAUSED_SLEEP_ACTIONS
+        if return_to_primary:
+            self.actions = PRIMARY_RETURN_ACTIONS
         D.require(set(binaries) == set(ROLES), 'missing-role-binary')
         self.binaries = {role: dict(binding) for role, binding in binaries.items()}
         for binding in self.binaries.values():
@@ -843,6 +1006,7 @@ class RecoveryBatchGate:
                           and reply.get('selectedMode') == 'externalOnly'
                           and reply.get('requiresExplicitActivation') is True, 'application-not-in-standby')
                 if reply.get('stateMode') == 'externalOnly':
+                    self.check_app_actions('standby', reply)
                     return reply
                 self.tick()
                 wait()
@@ -909,6 +1073,10 @@ class RecoveryBatchGate:
                     policy['exitOnly'] = True
                 if self.normal_wake_readiness:
                     policy['normalWakeReadiness'] = True
+                if self.sleep_stop:
+                    policy['noWakeDisable'] = True
+                if self.return_to_primary:
+                    policy['returnToPrimary'] = True
                 if self.stable_helper_loss:
                     policy['stableHelperLoss'] = True
                 if self.physical_unplug:
@@ -919,6 +1087,10 @@ class RecoveryBatchGate:
                     policy['initialOwnerCompleteObservation'] = True
                 if self.wake_restoration_owner_loss:
                     policy['wakeRestorationOwnerObservation'] = True
+                if self.wake_owner_complete:
+                    policy['wakeOwnerCompleteObservation'] = True
+                if self.applied_owner_loss:
+                    policy['appliedOwnerLoss'] = self.applied_owner_loss
                 json.dump(policy, output)
                 output.flush()
                 os.fsync(output.fileno())
@@ -973,6 +1145,12 @@ class RecoveryBatchGate:
                   'invalid-lifecycle-event')
         D.require(len(self.native_events) < 4096, 'lifecycle-overflow')
         observed = dict(event='native-observed', role=event['role'], stage=stage, continuousNs=at)
+        if 'sleepContext' in event:
+            D.require(event['role'] == 'controller', 'invalid-sleep-context')
+            observed['sleepContext'] = sleep_context(event['sleepContext'])
+        if stage in ('powerAcknowledgementFinished', 'powerAcknowledged') and 'succeeded' in event:
+            D.require(type(event['succeeded']) is bool, 'invalid-power-acknowledgement')
+            observed['succeeded'] = event['succeeded']
         if 'failureCode' in event:
             code = event['failureCode']
             observed['failureCode'] = code if type(code) is str and code in NATIVE_FAILURE_CODES else 'unclassified'
@@ -1012,8 +1190,15 @@ class RecoveryBatchGate:
                   or (self.initial_owner_loss and self.next_action == 1 and self.requested_at is not None
                       and at >= self.requested_at and event['role'] == 'controller'),
                   'unexpected-initial-owner-fault-exit')
-        if stage == 'initialOwnerCompleteFaultExitObserved':
-            D.require(self.initial_owner_complete and self.complete_fault_at is not None
+        if stage == 'appliedOwnerFaultExitObserved':
+            D.require(self.applied_owner_loss and self.next_action == 2 and self.complete_fault_at is not None
+                      and self.native_disable_count == 1 and not self.native_disable_pending
+                      and event['role'] == 'controller' and self.complete_fault_at <= at < self.complete_fault_at + 10 * D.NS
+                      and sum(item['stage'] == stage for item in self.native_events) == 1, 'unexpected-applied-owner-exit')
+        if stage in ('initialOwnerCompleteFaultExitObserved', 'wakeOwnerCompleteFaultExitObserved'):
+            scoped = self.initial_owner_complete if stage == 'initialOwnerCompleteFaultExitObserved' else (
+                self.wake_owner_complete and self.next_action == 4 and self.native_disable_count == 2)
+            D.require(scoped and self.complete_fault_at is not None
                       and event['role'] == 'controller' and self.native_disable_pending
                       and self.complete_fault_at <= at < self.complete_fault_at + 10 * D.NS,
                       'unexpected-initial-owner-complete-exit')
@@ -1029,7 +1214,7 @@ class RecoveryBatchGate:
             'enableConfigureStarted', 'enableCompleteStarted', 'recoveryEnableNativeStarted'},
             'initial-owner-unexpected-display-write')
         if stage == 'systemHasPoweredOn' and event['role'] == 'controller':
-            D.require(self.next_action == 4 and self.sleep_request_at is not None
+            D.require(self.actions[self.next_action - 1] == 'sleep' and self.sleep_request_at is not None
                       and at >= self.sleep_request_at, 'unexpected-native-wake')
             if self.wake is None:
                 self.wake = at
@@ -1046,7 +1231,7 @@ class RecoveryBatchGate:
             self.journal.append(dict(event='native-disable-observed', count=self.native_disable_count))
             first = (self.native_disable_count == 1 and self.next_action == 1
                      and self.requested_at is not None and at >= self.requested_at)
-            reapply = (not (self.exit_only or self.confirmed_c_exit) and self.native_disable_count == 2 and self.next_action == 4
+            reapply = (not (self.exit_only or self.confirmed_c_exit or self.sleep_stop) and self.native_disable_count == 2 and self.next_action == 4
                        and self.wake is not None and at >= self.wake)
             D.require(event['role'] == 'controller' and event.get('operation') == 'disable'
                       and not was_pending and (first or reapply), 'native-disable-outside-budget')
@@ -1077,21 +1262,29 @@ class RecoveryBatchGate:
 
     @contextmanager
     def observe_traced_owner(self, debugserver):
-        D.require((self.initial_owner_complete or self.wake_restoration_owner_loss) and self.owner_trace is None,
+        D.require((self.initial_owner_complete or self.wake_restoration_owner_loss or self.wake_owner_complete)
+                  and self.owner_trace is None,
                   'owner-complete-trace-unavailable')
-        owner = self.roles['owner']
-        current = self.read_process(owner['pid'])
-        tracer = self.read_process(current['parentPID'])
-        D.require(current['parentPID'] != owner['parentPID']
-                  and tracer['parentPID'] == os.getpid() and tracer['executable'] == str(debugserver),
-                  'owner-complete-tracer-unbound')
         # Darwin temporarily reports the LLDB debugserver as the traced owner's parent.
-        self.owner_trace = dict(tracer)
+        self.owner_trace = dict(traced_owner_parent(self.roles['owner'], debugserver, self.read_process))
         try:
             self.check_roles(('owner',))
             yield
         finally:
             self.owner_trace = None
+
+    def check_recovering_helper(self):
+        # Only a read-only witness may be attributed to a helper adopted after owner exit.
+        helper = self.roles['helper']
+        actual = self.read_process(helper['pid'])
+        if actual['parentPID'] != helper['parentPID']:
+            D.require((self.initial_owner_loss or self.initial_owner_complete or self.wake_owner_complete
+                       or self.wake_restoration_owner_loss or self.applied_owner_loss)
+                      and actual['parentPID'] == 1 and process_has_exited(self.roles['owner']),
+                      'process-reused-or-changed')
+            helper = dict(helper, parentPID=1)
+        D.require(process_key(actual) == process_key(helper), 'process-reused-or-changed')
+        D.require(D.digest(helper['executable']) == self.binaries['helper']['sha256'], 'candidate-binary-mismatch')
 
     def check_roles(self, roles):
         for role in roles:
@@ -1114,7 +1307,7 @@ class RecoveryBatchGate:
             D.require(not self.inflight and self.next_action < len(self.actions)
                       and action == self.actions[self.next_action], 'action-order-or-quota')
             D.require(callable(send) and callable(verify), 'missing-action-adapter')
-            required = ('app',) if action == 'start' else ROLES
+            required = ('app',) if action == 'start' or (self.return_to_primary and action == 'stop') else ROLES
             self.check_roles(required)
             self.tick()
             # Durable consumption precedes dispatch; failure or a late result never refunds it.
@@ -1126,7 +1319,7 @@ class RecoveryBatchGate:
             self.tick()
             self.requested_at = self.last_time
             self.request_event_start = len(self.native_events)
-            if self.native_budget_directory is not None and action in ('start', 'sleep'):
+            if self.native_budget_directory is not None and (action == 'start' or (action == 'sleep' and not self.sleep_stop)):
                 name = 'initial-authorized.json' if action == 'start' else 'wake-authorized.json'
                 with D.CLOCK.private_file(self.native_budget_directory / name, create=True) as output:
                     json.dump(self.requested_at, output)
@@ -1147,11 +1340,12 @@ class RecoveryBatchGate:
             D.require(verify() is True, 'action-not-confirmed')
             self.tick()
             if self.stream is not None and action in ('start', 'restore', 'confirm-user', 'sleep'):
-                expected_count = 0 if self.initial_owner_loss else 2 if action == 'sleep' else 1
+                expected_count = 0 if self.initial_owner_loss else 2 if action == 'sleep' and not self.sleep_stop else 1
                 D.require(self.native_disable_count == expected_count and not self.native_disable_pending,
                           'native-disable-incomplete')
-            if action != 'stop' and not (self.initial_owner_loss or self.initial_owner_complete):
-                self.check_roles(ROLES)
+            if action not in ('stop', 'lose-owner') and not (self.initial_owner_loss or self.initial_owner_complete
+                                         or (action == 'sleep' and self.wake_owner_complete)):
+                self.check_roles(('app',) if action == 'primary' else ROLES)
             self.tick()
             self.journal.append(dict(event='action-confirmed', action=action))
             self.tick()
@@ -1167,13 +1361,18 @@ class RecoveryBatchGate:
             self.tick()
             reading = action == 'status'
             commands = {'start': 'apply-externalOnly', 'restore': 'restore-for-configuration',
-                        'confirm-user': 'confirm-configuration', 'stop': 'quit'}
+                        'confirm-user': 'confirm-configuration', 'primary': 'apply-externalPrimary', 'stop': 'quit'}
             D.require((reading and (self.verifying or (self.next_action == 0 and 'app' in self.roles)))
                       or (self.inflight and self.next_action > 0 and not self.verifying
                           and action in commands and action == self.actions[self.next_action - 1]),
                       'control-outside-request')
             if action == 'confirm-user':
                 D.require(self.configuration_visual_at is not None, 'configuration-needs-human-confirmation')
+            if action == 'primary':
+                D.require(self.return_to_primary and self.primary_request is not None
+                          and self.primary_request['requestedAtNanoseconds'] == self.requested_at
+                          and D.CLOCK.load_private(self.native_budget_directory / 'primary-authorized.json')
+                          == self.primary_request, 'primary-permit-unbound')
             self.check_roles(('app',))
             app = self.roles['app']
             target = f"{app['pid']}:{app['startSeconds']}:{app['startMicroseconds']}"
@@ -1204,6 +1403,61 @@ class RecoveryBatchGate:
             self._latch_stop()
             raise
 
+    def require_app_actions(self, phase, actions):
+        expected = {'quit'} if phase in ('wake-wait', 'wake-applying') else {'apply-externalOnly', 'quit'}
+        if self.return_to_primary:
+            expected.add('apply-externalPrimary')
+        if phase in ('start', 'wake', 'before-fault', 'before-primary'):
+            expected.add('restore-for-configuration')
+        elif phase in ('restore', 'confirm-user', 'manual-pause'):
+            expected.update(('retry', 'confirm-configuration'))
+        D.require(isinstance(actions, list) and len(actions) == len(expected)
+                  and all(type(item) is str for item in actions) and set(actions) == expected,
+                  'application-actions-unbound')
+
+    def check_app_actions(self, phase, reply):
+        if not self.shared_candidate:
+            return
+        actions = reply.get('actions')
+        self.require_app_actions(phase, actions)
+        self.journal.append(dict(event='application-checkpoint', phase=phase, continuousNs=self.last_time,
+            sessionState=reply['sessionState'], selectedMode=reply['selectedMode'], stateMode=reply['stateMode'],
+            requiresExplicitActivation=reply['requiresExplicitActivation'], actions=actions))
+
+    def verify_wake_states(self, reply):
+        # Polls may skip the entire reapplication. Bind each rendered state to this sleep's native event.
+        expected = [('sleepRequested', 'wakeRecovery', 'wake-wait'),
+                    ('pauseVerificationFinished', 'manualConfiguration', 'manual-pause'),
+                    ('wakeReapplicationStarted', 'applying', 'wake-applying'),
+                    ('disableFinished', 'applied', 'wake')]
+        count = {'wake-wait': 1, 'manual-pause': 2}.get(self.sleep_stop, 3 if self.wake_owner_complete else 4)
+        stages = [step[0] for step in expected]
+        events = [e for e in self.native_events[self.request_event_start:]
+                  if e['role'] == 'controller' and e['stage'] in stages]
+        states = reply.get('wakeStates')
+        D.require([e['stage'] for e in events] == stages[:count] and isinstance(states, list)
+                  and (len(states) == count or (self.wake_owner_complete and 0 < len(states) < count))
+                  and reply.get('result') == 'status', 'wake-application-history-missing')
+        previous = self.requested_at
+        for index, (native, observed, (_, state, phase)) in enumerate(zip(events, states, expected)):
+            upper = events[index + 1]['continuousNs'] if index + 1 < count else self.last_time
+            D.require(isinstance(observed, dict) and set(observed) == {'continuousNs', 'sessionState', 'stateMode',
+                      'selectedMode', 'requiresExplicitActivation', 'appliedCheckmark', 'actions'}
+                      and type(observed['continuousNs']) is int
+                      and self.requested_at <= native['continuousNs'] <= observed['continuousNs'] <= upper <= self.last_time
+                      and previous <= observed['continuousNs'] and observed['sessionState'] == {state: {}}
+                      and observed['stateMode'] == observed['selectedMode'] == 'externalOnly'
+                      and observed['requiresExplicitActivation'] is False
+                      and observed['appliedCheckmark'] is (state == 'applied'), 'wake-application-history-unbound')
+            self.require_app_actions(phase, observed['actions'])
+            previous = observed['continuousNs']
+        D.require(all(reply.get(key) == states[-1][key] for key in ('sessionState', 'stateMode', 'selectedMode', 'actions'))
+                  and reply.get('requiresExplicitActivation') is False, 'wake-application-history-changed')
+        if len(states) < count:
+            return False
+        self.journal.append(dict(event='verified-wake-application', states=states))
+        return True
+
     def verify_application(self, action, reply, events=None):
         try:
             self.tick()
@@ -1213,7 +1467,9 @@ class RecoveryBatchGate:
                 D.require(events is None, 'lifecycle-input-override')
                 events = [event for event in self.native_events[self.request_event_start:] if event['role'] == 'controller'
                           and event['continuousNs'] >= self.requested_at]
-            return application_checkpoint(action, reply, events, self.requested_at, self.last_time, self.deadline)
+            verified = application_checkpoint(action, reply, events, self.requested_at, self.last_time, self.deadline)
+            self.check_app_actions(action, reply)
+            return verified
         except BaseException:
             self._latch_stop()
             raise
@@ -1238,7 +1494,7 @@ class RecoveryBatchGate:
         try:
             self.tick()
             D.require(not (self.exit_only or self.confirmed_c_exit), 'exit-only-power-event')
-            D.require(self.next_action == 4 and self.power_event is None and self.sleep_request_at is not None,
+            D.require(self.actions[self.next_action - 1] == 'sleep' and self.power_event is None and self.sleep_request_at is not None,
                       'unexpected-power-event')
             sleep = D.CLOCK.uint(event['willSleepAtNanoseconds'])
             wake = D.CLOCK.uint(event['didWakeAtNanoseconds'])
@@ -1253,23 +1509,45 @@ class RecoveryBatchGate:
             self._latch_stop()
             raise
 
+    def verify_sleep_interval(self, before, after, evidence, probe_sha256):
+        self.tick()
+        D.require(not (self.exit_only or self.confirmed_c_exit), 'exit-only-power-event')
+        D.require(self.inflight and self.verifying and self.actions[self.next_action - 1] == 'sleep' and self.power_event is not None
+                  and self.wake is not None, 'sleep-checkpoint-order')
+        assessment = D.CLOCK.compare(before, after, evidence)
+        self.journal.append(dict(event='sleep-measurement', assessment=assessment))
+        D.require(evidence['intervals'][0]['powerEvent'] == self.power_event, 'wake-marker-mismatch')
+        D.require(before['probeSHA256'] == probe_sha256
+                  and self.started <= D.CLOCK.native_bounds(before['before'])[0]
+                  and D.CLOCK.native_bounds(before['after'])[1] <= self.sleep_request_at
+                  and D.CLOCK.native_bounds(after['after'])[1] <= self.last_time, 'sleep-capture-outside-batch')
+        D.require(assessment['measurementSupported'] is True, 'real-sleep-unproved')
+
+    def verify_wake_preparation(self, preparation, consumed=None):
+        wake = D.CLOCK.uint(preparation['wakeAtNanoseconds'])
+        ready = D.CLOCK.uint(preparation['configurationReadyAtNanoseconds'])
+        prepared = D.CLOCK.uint(preparation['readyAtNanoseconds'])
+        stages = ['sleepRequested', 'systemHasPoweredOn', 'wakeTopologyReady', 'pauseVerificationFinished']
+        if consumed is not None:
+            stages.append('disableStarted')
+        events = [e for e in self.native_events[self.request_event_start:] if e['role'] == 'controller'
+                  and e['stage'] in (*stages, 'disableStarted', 'disableFinished', 'restorationStarted')]
+        D.require(self.wake_owner_complete and self.wake == wake and self.power_event is not None
+                  and [e['stage'] for e in events] == stages
+                  and self.requested_at <= events[0]['continuousNs'] <= events[1]['continuousNs'] == wake
+                  <= events[2]['continuousNs'] <= ready <= events[3]['continuousNs'] <= prepared <= self.last_time
+                  and (consumed is None or prepared <= consumed <= events[4]['continuousNs'] <= self.last_time),
+                  'wake-owner-preparation-unbound')
+
     def verify_sleep(self, before, after, evidence, reply, probe_sha256):
         try:
-            self.tick()
-            D.require(not (self.exit_only or self.confirmed_c_exit), 'exit-only-power-event')
-            D.require(self.inflight and self.verifying and self.next_action == 4 and self.power_event is not None
-                      and self.wake is not None, 'sleep-checkpoint-order')
-            assessment = D.CLOCK.compare(before, after, evidence)
-            self.journal.append(dict(event='sleep-measurement', assessment=assessment))
-            D.require(evidence['intervals'][0]['powerEvent'] == self.power_event, 'wake-marker-mismatch')
-            D.require(before['probeSHA256'] == probe_sha256
-                      and self.started <= D.CLOCK.native_bounds(before['before'])[0]
-                      and D.CLOCK.native_bounds(before['after'])[1] <= self.sleep_request_at
-                      and D.CLOCK.native_bounds(after['after'])[1] <= self.last_time, 'sleep-capture-outside-batch')
-            D.require(assessment['measurementSupported'] is True, 'real-sleep-unproved')
+            self.verify_sleep_interval(before, after, evidence, probe_sha256)
             D.require(reply.get('result') == 'status' and reply.get('sessionState') == {'applied': {}}
                       and reply.get('selectedMode') == reply.get('stateMode') == 'externalOnly'
                       and reply.get('requiresExplicitActivation') is False, 'wake-reapplication-unconfirmed')
+            self.check_app_actions('wake', reply)
+            if self.wake_restoration_owner_loss:
+                self.verify_wake_states(reply)
             readiness = ('wakeTopologyReady', 'pauseVerificationFinished') if self.normal_wake_readiness else (
                 'restorationStarted', 'restorationVerified')
             required = iter(('sleepRequested', 'systemHasPoweredOn', *readiness, 'disableStarted', 'disableFinished'))
@@ -1293,7 +1571,8 @@ class RecoveryBatchGate:
             self.tick()
             D.require(self.inflight and self.verifying and self.next_action == len(self.actions), 'exit-checkpoint-order')
             self.verify_restoration(expected_snapshot, expected_hardware, snapshots, internal_reply,
-                                    self.requested_at, self.last_time, has_exited)
+                                    self.primary_request['requestedAtNanoseconds'] if self.return_to_primary else self.requested_at,
+                                    self.last_time, has_exited)
             self.journal.append(dict(event='independent-exit-verified'))
             self.tick()
             return True
@@ -1301,18 +1580,74 @@ class RecoveryBatchGate:
             self._latch_stop()
             raise
 
-    def verify_restoration(self, expected_snapshot, expected_hardware, snapshots, internal_reply,
-                           requested_at, observed_at, has_exited=process_has_exited):
-        # 故障收尾复用同一终验，但不恢复动作许可或改变原失败结果。
-        D.require(type(requested_at) is int and type(observed_at) is int
-                  and self.started <= requested_at <= observed_at, 'invalid-restoration-window')
-        D.require(isinstance(self.stream, LifecyclePipe) and self.stream.eof
-                  and self.stream.error is None and not self.stream.connection_error
-                  and self.native_budget_directory is not None, 'exit-checkpoint-order')
-        D.require(self.application_process is not None and self.application_process.poll() == 0,
-                  'application-exit-not-normal')
-        D.require(set(self.roles) == set(ROLES) and all(has_exited(self.roles[role]) for role in ROLES),
-                  'controller-still-running')
+    def verify_sleep_stop(self, original):
+        """在管道 EOF 后核对受理时的代次、意图与最终责任，事件顺序取各角色实际采样时间。"""
+        waiting = self.sleep_stop == 'wake-wait'
+        D.require(self.sleep_stop and self.stream.eof and self.confirmed_requests == len(self.actions)
+                  and self.native_disable_count == 1 and not self.native_disable_pending
+                  and self.sleep_request_at is not None and self.wake is not None
+                  and not any(os.path.lexists(self.native_budget_directory / name)
+                              for name in ('wake-authorized.json', 'wake-consumed.json')),
+                  'sleep-stop-quota-unbound')
+        events = self.native_events
+
+        def one(role, stage, **flags):
+            matches = [e for e in events if e['role'] == role and e['stage'] == stage]
+            D.require(len(matches) == 1, 'sleep-stop-stage-unbound')
+            event = matches[0]
+            if flags:
+                c = sleep_context(event.get('sleepContext'))
+                D.require(not c['faulted'] and all(c[k] == v for k, v in flags.items()),
+                          'sleep-stop-intent-unbound')
+            if stage == 'powerAcknowledged':
+                D.require(event.get('succeeded') is True, 'sleep-stop-ack-unbound')
+            return event['continuousNs']
+
+        for role in ('controller', 'helper'):
+            flags = dict(cycle=1, paused=True, resumeAfterWake=waiting, normalWakeReadiness=waiting,
+                         stopRequested=False, wakeRecoveryRequired=True) if role == 'controller' else {}
+            requested = one(role, 'sleepRequested', **dict(flags, sleeping=True, preparingForSleep=True) if flags else {})
+            ack = one(role, 'powerAcknowledged', **dict(flags, sleeping=True, preparingForSleep=False) if flags else {})
+            wake = one(role, 'systemHasPoweredOn', **dict(flags, sleeping=False, preparingForSleep=False) if flags else {})
+            D.require(self.sleep_request_at <= requested <= ack < wake <= self.requested_at,
+                      'sleep-stop-power-order')
+        pause = one('controller', 'manualPauseRequested', cycle=0, resumeAfterWake=False, stopRequested=False)
+        stop = one('controller', 'stopRequested', cycle=1, stopRequested=True, resumeAfterWake=False,
+                   sleeping=False, normalWakeReadiness=False)
+        D.require(pause <= self.sleep_request_at < self.wake <= self.requested_at <= stop <= self.last_time
+                  and not any(e['stage'] == 'wakeReapplicationStarted' for e in events),
+                  'sleep-stop-action-order')
+        if waiting:
+            received = one('controller', 'stopWhileWakeWaiting', cycle=1, normalWakeReadiness=True,
+                           resumeAfterWake=True, stopRequested=False, sleeping=False, wakeRecoveryRequired=True)
+            D.require(self.requested_at <= received <= stop
+                      and any(e['role'] == 'controller' and e['stage'] == 'wakeTopologyWaiting'
+                              and self.wake <= e['continuousNs'] <= self.requested_at
+                              and sleep_context(e.get('sleepContext'))['cycle'] == 1 for e in events)
+                      and not any(e['stage'] == 'wakeTopologyReady' for e in events),
+                      'wake-wait-stop-missed')
+        else:
+            pauses = [e for e in events if e['role'] == 'controller' and e['stage'] == 'pauseVerificationFinished']
+            D.require(len(pauses) == 2 and pause <= pauses[0]['continuousNs'] <= self.sleep_request_at
+                      and self.wake <= pauses[1]['continuousNs'] < self.wake + 60 * D.NS
+                      and pauses[1]['continuousNs'] <= self.requested_at
+                      and not any(e['stage'] in ('configurationConfirmationStarted', 'stopWhileWakeWaiting') for e in events),
+                      'manual-pause-not-preserved')
+            if any(e['stage'] in ('wakeTopologyWaiting', 'wakeTopologyReady') for e in events):
+                ready = one('controller', 'wakeTopologyReady', **dict(flags, sleeping=False, preparingForSleep=False))
+                D.require(self.wake <= ready <= pauses[1]['continuousNs']
+                          and all(self.wake <= e['continuousNs'] <= ready for e in events
+                                  if e['stage'] == 'wakeTopologyWaiting'), 'manual-pause-not-preserved')
+            for cycle, event in enumerate(pauses):
+                state = sleep_context(event.get('sleepContext'))
+                D.require(state['cycle'] == cycle and state['paused'] and not any(
+                    state[key] for key in SLEEP_FLAGS - {'paused'}), 'manual-pause-not-preserved')
+        receipt = D.CLOCK.load_private(self.native_budget_directory / 'restoration.json')
+        D.require(all(receipt['record'][key] == original[key] for key in ('session', 'generation'))
+                  and stop <= receipt['verifiedAtNanoseconds'], 'sleep-stop-restoration-unbound')
+        return dict(phase=self.sleep_stop, cycle=1, wakeAtNanoseconds=self.wake, stopAtNanoseconds=stop)
+
+    def restored_internal_record(self, expected_snapshot, expected_hardware, requested_at, observed_at):
         receipt = D.CLOCK.load_private(self.native_budget_directory / 'restoration.json')
         app = {key: self.roles['app'][key] for key in ('pid', 'startSeconds', 'startMicroseconds')}
         D.require(receipt.get('version') == 1 and receipt.get('app') == app
@@ -1339,6 +1674,22 @@ class RecoveryBatchGate:
         D.require(responsibility.get('baseline') is True and responsibility.get('pending') is False
                   and responsibility.get('hardwareIdentity') == expected_hardware
                   and responsibility.get('identity') == expectation['internalIdentity'], 'internal-restoration-unverified')
+        return record
+
+    def verify_restoration(self, expected_snapshot, expected_hardware, snapshots, internal_reply,
+                           requested_at, observed_at, has_exited=process_has_exited):
+        # 故障收尾复用同一终验，但不恢复动作许可或改变原失败结果。
+        D.require(type(requested_at) is int and type(observed_at) is int
+                  and self.started <= requested_at <= observed_at, 'invalid-restoration-window')
+        D.require(isinstance(self.stream, LifecyclePipe) and self.stream.eof
+                  and self.stream.error is None and not self.stream.connection_error
+                  and self.native_budget_directory is not None, 'exit-checkpoint-order')
+        D.require(self.application_process is not None and self.application_process.poll() == 0,
+                  'application-exit-not-normal')
+        D.require(set(self.roles) == set(ROLES) and all(has_exited(self.roles[role]) for role in ROLES),
+                  'controller-still-running')
+        self.restored_internal_record(expected_snapshot, expected_hardware, requested_at, observed_at)
+        expected = D.signature(expected_snapshot)
         D.require(len(snapshots) == 2 and all(D.signature(snapshot) == expected for snapshot in snapshots),
                   'C-or-mode-mismatch')
         inner = next(d for d in snapshots[-1]['displays'] if D.WIRE.identity_case(d['identity']) == 'builtIn')
