@@ -311,7 +311,9 @@ public func runInternalApplicationWorkerIfRequested() -> Bool {
                     }
                     state.started = true
                     if recoveryOnly { try state.beginRecovery() }
+                    traceSwitch("worker_start_received", peer: parentPID)
                     sessionQueue.async {
+                        traceSwitch("worker_session_started")
                         if recoveryOnly {
                             do {
                                 let store = try RecoveryStore(directory: URL(fileURLWithPath: arguments[2], isDirectory: true))
@@ -349,6 +351,7 @@ public func runInternalApplicationWorkerIfRequested() -> Bool {
                                 }
                                 try session.start()
                             } catch {
+                                traceSwitch("worker_session_failed", error: error)
                                 let recordIsAbsent: Bool
                                 do {
                                     recordIsAbsent = try RecoveryStore(directory: directory).load() == nil
@@ -378,6 +381,7 @@ public func runInternalApplicationWorkerIfRequested() -> Bool {
                 case .confirmUser:
                     state.session?.receiveApplicationCommand(.confirmUser)
                 case .reapply:
+                    traceSwitch("worker_reapply_received", peer: parentPID)
                     state.session?.receiveApplicationCommand(.reapply)
                 }
             } catch {

@@ -457,11 +457,17 @@ final class InternalApplicationControllerTests: XCTestCase {
             processFactory: factory
         )
 
-        controller?.startApplication(registerEvents: false) { recorder.append($0) }
+        let timing = SwitchTimingRecorder()
+        timing.record { controller?.startApplication(registerEvents: false) { recorder.append($0) } }
 
         XCTAssertTrue(pumpMainRunLoop { recorder.statuses.contains(.recoveryIncomplete) })
         XCTAssertEqual(recorder.arguments?.first, "--internal-app-session")
         XCTAssertEqual(recorder.arguments?.count, 3)
+        XCTAssertEqual(timing.stages, ["worker_queue", "worker_queue_started", "worker_spawn_started",
+                                      "worker_spawned", "worker_handshake_started", "worker_handshake_failed"])
+        XCTAssertEqual(timing.markers.last?.peer, getpid())
+        XCTAssertNotNil(timing.markers.last?.failure)
+        XCTAssertEqual(timing.markers.first?.request, timing.markers.last?.request)
         controller = nil
     }
 

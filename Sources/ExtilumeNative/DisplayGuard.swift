@@ -383,6 +383,7 @@ final class GuardSession: @unchecked Sendable {
                 if let applied = try applyProtectedInternalRecord(
                     store: store, prepared: prepared, operation: { try self.applyDurable($0, wakeReadiness: wakeReadiness) },
                     recoverOnFailure: { [self] durable, error in
+                        traceSwitch("protected_application_failed", error: error)
                         record = durable
                         if authorizationLock.withLock({ lifecycle.pauseAfterFailure(error, protectionReady: authorization.ready) }) {
                             pauseForConfiguration(forSleep: true)
@@ -416,7 +417,9 @@ final class GuardSession: @unchecked Sendable {
             )
             let parentChannel: GuardChannel = try {
                 let pair = try GuardChannel.pair()
+                traceSwitch("helper_spawn_started")
                 child = try spawnProbe(["--display-guard", directory.path], channel: pair.1)
+                traceSwitch("helper_spawned", peer: child)
                 try disableBatchBudget?.registerProcess(role: "helper", pid: child)
                 applicationCallbacks?.helperStarted(child)
                 return pair.0
@@ -439,6 +442,7 @@ final class GuardSession: @unchecked Sendable {
             }
             deathSource = source
             source.resume()
+            traceSwitch("helper_handshake_started", peer: child)
             try parentChannel.send(contract)
             let reply = try parentChannel.receive(GuardReply.self)
             if operation == .disableInternal {
@@ -460,6 +464,7 @@ final class GuardSession: @unchecked Sendable {
             throw GuardError.protectionLost
         }
         try checkProtection(durable)
+        traceSwitch("protection_ready", peer: child)
         if let enableTransaction {
             guard let observer = connectionObserver else { throw GuardError.protectionLost }
             let sleepEpoch = authorizationLock.withLock { lifecycle.sleepEpoch }
@@ -495,6 +500,7 @@ final class GuardSession: @unchecked Sendable {
                 )
             }
             try disableBatchBudget?.consume(wakeAt: budgetTimes.0, configurationReadyAt: budgetTimes.1)
+            traceSwitch("protected_primary_started")
             try translateProtectedInternalLayout(
                 record: durable, loadRecord: { try self.store.load() },
                 snapshotReader: { try self.readGuardSnapshot(durable) },
@@ -504,6 +510,7 @@ final class GuardSession: @unchecked Sendable {
                 },
                 checkProtection: { try self.checkProtection($0) }
             )
+            traceSwitch("protected_primary_verified")
             do { return try performProtectedInternalDisable(
                 record: durable, loadRecord: { try self.store.load() },
                 disable: { pending in
@@ -640,8 +647,12 @@ final class GuardSession: @unchecked Sendable {
                 }
             case "reapply" where self.operation == .disableInternal:
                 self.reapplication.cancel()
+                traceSwitch("worker_reapply_started")
                 do { try self.reapply() }
-                catch { print("重新应用未完成；保留当前基准及恢复责任。") }
+                catch {
+                    traceSwitch("worker_reapply_failed", error: error)
+                    print("重新应用未完成；保留当前基准及恢复责任。")
+                }
             case "crash": _exit(99)
             case "lose-guard": _ = kill(self.child, SIGKILL)
             default: print("有效命令：status / restore / confirm-user / reapply / stop / crash / lose-guard / invalidate-connection；前三项配置命令仅用于受保护停用验证。")

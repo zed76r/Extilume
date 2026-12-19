@@ -127,7 +127,8 @@ final class ProtectedInternalApplicationTests: XCTestCase {
             )
         }
 
-        try withStore { store, _ in
+        let timing = SwitchTimingRecorder()
+        try timing.record { try withStore { store, _ in
             let owned = try XCTUnwrap(applyProtectedInternalRecord(
                 store: store, prepared: prepared,
                 operation: { durable in
@@ -196,7 +197,9 @@ final class ProtectedInternalApplicationTests: XCTestCase {
             XCTAssertEqual(restored.baseline, c)
             XCTAssertTrue(restored.canClear)
             XCTAssertNil(restored.independentGuardVerified)
-        }
+        } }
+        XCTAssertEqual(timing.stages, ["protected_primary_readback_started", "protected_primary_readback_verified",
+                                       "internal_disable_readback_started", "internal_disable_readback_verified"])
     }
 
     func testStoreApplyPersistsApplyingBeforeProtectedDisableAndConfirmsSingleExternalLayout() throws {

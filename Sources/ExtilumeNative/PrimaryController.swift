@@ -60,8 +60,15 @@ func configureOrigins(_ origins: [UInt32: DisplayOrigin], option: CGConfigureOpt
         }
     }
     try validateBeforeCommit()
+    // 最后复核与提交之间不编码或打印诊断。
+    let timing = SwitchTiming.current ?? SwitchTiming.process
+    let started = timing == nil ? nil : try? ContinuousClock.nanoseconds()
     let completion = try nativeCall { CGCompleteDisplayConfiguration(configuration, option) }
     completed = true // SDK 规定 Complete 返回后句柄无效，包括失败返回。
+    if let timing, let started, let ended = try? ContinuousClock.nanoseconds() {
+        timing.mark(option == .forAppOnly ? "origin_commit_started" : "restore_commit_started", at: started)
+        timing.mark(completion == .success ? "origin_commit_returned" : "origin_commit_failed", at: ended)
+    }
     guard completion == .success else {
         throw PrimaryError.transactionFailed
     }
@@ -352,7 +359,9 @@ final class PrimaryController: @unchecked Sendable {
     }
 
     func startApplication(registerEvents: Bool = true, recoveryOnly: Bool = false, onStatus: @escaping @Sendable (PrimarySessionStatus) -> Void) {
-        queue.async { [self] in
+        SwitchTiming.current?.mark("primary_queued")
+        queue.async(execute: SwitchTiming.carry { [self] in
+            SwitchTiming.current?.mark("primary_started")
             statusHandler = onStatus
             applicationWantsEvents = registerEvents
             applicationResumePending = lidReader() == "合盖"
@@ -367,7 +376,7 @@ final class PrimaryController: @unchecked Sendable {
             } catch {
                 publish(.recoveryIncomplete)
             }
-        }
+        })
         if registerEvents {
             sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.willSleepNotification, object: nil, queue: nil
@@ -379,17 +388,19 @@ final class PrimaryController: @unchecked Sendable {
     }
 
     func retryApplication() {
-        guard let request = beginApplicationRequest() else { return }
-        queue.async { [self] in
+        guard let request = beginApplicationRequest() else { SwitchTiming.current?.mark("rejected"); return }
+        SwitchTiming.current?.mark("retry_queued")
+        queue.async(execute: SwitchTiming.carry { [self] in
+            SwitchTiming.current?.mark("retry_started")
             activeApplicationRequestIdentifier = request
             defer { activeApplicationRequestIdentifier = nil; endApplicationRequest(request) }
-            guard !stopping, applicationStatus.canRetryApplication else { return }
+            guard !stopping, applicationStatus.canRetryApplication else { SwitchTiming.current?.mark("cancelled"); return }
             reapplication.cancel()
             do {
                 try ensureApplicationEvents()
                 performApplication()
             } catch { publish(.recoveryIncomplete) }
-        }
+        })
     }
 
     func recoverApplication() {
@@ -476,7 +487,9 @@ final class PrimaryController: @unchecked Sendable {
             configurationEpoch = UUID()
         }
         reapplication.invalidate()
-        queue.async { [self] in
+        SwitchTiming.current?.mark("quit_queued")
+        queue.async(execute: SwitchTiming.carry { [self] in
+            SwitchTiming.current?.mark("quit_started")
             stopping = true
             reapplication.cancel()
             publish(.restoringAndQuitting)
@@ -496,7 +509,7 @@ final class PrimaryController: @unchecked Sendable {
                 publish(quitRecoveryFailureStatus())
                 completion(false)
             }
-        }
+        })
     }
 
     private func ensureApplicationEvents() throws {
@@ -562,18 +575,20 @@ final class PrimaryController: @unchecked Sendable {
     }
 
     private func performApplication(isCurrent: @Sendable () -> Bool = { true }) {
-        guard !stopping, !priorResponsibility, !applicationStatus.needsRecovery else { return }
+        guard !stopping, !priorResponsibility, !applicationStatus.needsRecovery else { SwitchTiming.current?.mark("cancelled"); return }
         if applicationIsSleeping {
+            SwitchTiming.current?.mark("cancelled")
             publish(.unsupported("系统睡眠中，等待唤醒"))
             return
         }
         do {
             try observe(source: .reconnect)
-            guard isCurrent(), !applicationRequestLock.withLock({ quitRequested || applicationSleepRequested }) else { return }
+            guard isCurrent(), !applicationRequestLock.withLock({ quitRequested || applicationSleepRequested }) else { SwitchTiming.current?.mark("cancelled"); return }
             publish(.applying)
             try apply(isCurrent: isCurrent)
             try refreshApplicationStatus()
         } catch {
+            SwitchTiming.current?.mark(error as? PrimaryError == .superseded ? "cancelled" : "primary_failed", error: error)
             if record?.sourceUnresolved == true { publish(.unconfirmed); return }
             if applicationIsSleeping {
                 publish(.unsupported("系统睡眠中，等待唤醒"))
@@ -623,7 +638,7 @@ final class PrimaryController: @unchecked Sendable {
         let target = try layoutByMakingMain(current, target: targetID)
         if let record, record.sourceUnresolved { throw RecoveryError.unresolvedSource }
         // 重复的连接及自身事件在 B 上不产生新的事务。
-        guard target != current else { return }
+        guard target != current else { SwitchTiming.current?.mark("no_op"); return }
         let prepared: RecoveryRecord
         if let restored = record, restored.canClear {
             guard current == restored.baseline else { throw RecoveryError.unresolvedSource }
@@ -641,6 +656,7 @@ final class PrimaryController: @unchecked Sendable {
         do {
             record = try store.apply(prepared, beforeOperation: {
                 stage = "写入前独立读回"
+                SwitchTiming.current?.mark("primary_prewrite_check")
                 let immediatelyBefore = try snapshotReader()
                 guard isCurrent(), lidReader() == "开盖",
                       !(statusHandler != nil && applicationRequestLock.withLock({ quitRequested || applicationSleepRequested })) else { throw PrimaryError.superseded }
@@ -648,9 +664,11 @@ final class PrimaryController: @unchecked Sendable {
             }) {
                 stage = "公开坐标写入"
                 try originWriter(origins, .forAppOnly)
+                SwitchTiming.current?.mark("primary_write_returned")
                 stage = "写入后目标读回"
                 let after = try snapshotReader().layout()
                 guard after == target else { throw PrimaryError.readbackMismatch }
+                SwitchTiming.current?.mark("primary_readback")
                 stage = "应用确认与记录落盘"
                 return (after, nil)
             }

@@ -5,6 +5,17 @@ import XCTest
 @testable import ExtilumeNative
 
 final class InternalLifecycleTimingTests: XCTestCase {
+    func testSwitchTimingRedactsErrorDetails() throws {
+        let recorder = SwitchTimingRecorder()
+        recorder.record { traceSwitch("worker_launch_failed", error: NSError(domain: "private-path", code: 42)) }
+        let marker = try XCTUnwrap(recorder.markers.first)
+        let data = try JSONEncoder().encode(marker)
+        let event = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(event.keys), ["type", "request", "continuousNs", "pid", "stage", "failure"])
+        XCTAssertEqual(event["failure"] as? String, "unclassified")
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("private-path"))
+    }
+
     func testSleepContextContainsOnlyAnonymousCycleAndState() throws {
         var state = InternalSessionLifecycle()
         state.requestPause()
@@ -177,5 +188,19 @@ final class InternalLifecycleTimingTests: XCTestCase {
         XCTAssertEqual(value["failureCode"] as? String, "unclassified")
         XCTAssertFalse(line.contains("CANARY"))
         XCTAssertEqual(Set(value.keys), ["type", "clock", "role", "stage", "continuousNs", "mainThread", "succeeded", "failureCode"])
+    }
+}
+
+final class SwitchTimingRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [SwitchTiming.Marker] = []
+    var markers: [SwitchTiming.Marker] { lock.withLock { events } }
+    var stages: [String] { markers.map(\.stage) }
+
+    func record<T>(_ work: () throws -> T) rethrows -> T {
+        let timing = SwitchTiming(request: UUID()) { marker in
+            self.lock.withLock { self.events.append(marker) }
+        }
+        return try SwitchTiming.$current.withValue(timing, operation: work)
     }
 }

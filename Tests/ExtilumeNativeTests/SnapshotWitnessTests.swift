@@ -8,7 +8,8 @@ final class SnapshotWitnessTests: XCTestCase {
     func testCloseoutScanAcceptsExitedWitnessButPreservesReplyAndExitValidation() throws {
         for exitCode: Int32 in [0, 1] {
             var child: pid_t = 0
-            let result = Result {
+            let timing = SwitchTimingRecorder()
+            let result = timing.record { Result {
                 try freshWitness(Int.self, arguments: ["--display-snapshot"], spawn: { arguments, channel in
                     child = try self.spawnFixture(arguments: arguments, channel: channel,
                         frame: self.framed(42), exitCode: exitCode, slowExit: false,
@@ -31,7 +32,11 @@ final class SnapshotWitnessTests: XCTestCase {
                     }
                     XCTAssertEqual(info.si_pid, child)
                 }, validate: { $0 == 42 })
-            }
+            } }
+            XCTAssertEqual(timing.stages, ["display_witness_started", "witness_spawned",
+                                           exitCode == 0 ? "witness_finished" : "witness_failed"])
+            XCTAssertEqual(timing.markers.last?.peer, child)
+            XCTAssertEqual(timing.markers.last?.failure, exitCode == 0 ? nil : "witness-exit")
             if exitCode == 0 { XCTAssertEqual(try result.get(), 42) }
             else { XCTAssertThrowsError(try result.get()) { XCTAssertEqual($0 as? SnapshotWitnessError, .processFailed) } }
             assertAlreadyReaped(child)
@@ -366,7 +371,11 @@ final class SnapshotWitnessTests: XCTestCase {
 
     func testNoReplyTimeoutTracesReplyWaitAndCleansUpChild() throws {
         var stages: [InternalLifecycleStage] = []
-        let run = runWitness(frame: nil, slowExit: true, trace: { stages.append($0) })
+        let timing = SwitchTimingRecorder()
+        let run = timing.record { runWitness(frame: nil, slowExit: true, trace: { stages.append($0) }) }
+        XCTAssertEqual(timing.stages, ["hardware_witness_started", "witness_spawned", "witness_failed"])
+        XCTAssertEqual(timing.markers.last?.peer, run.process)
+        XCTAssertEqual(timing.markers.last?.failure, "witness-timeout")
 
         guard let error = assertFailure(run.result, equals: .timedOut) else { return }
         XCTAssertEqual(stages, [

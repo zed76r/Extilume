@@ -16,6 +16,7 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
     private var controller: (any PrimaryApplicationControlling)?
     private var activeMode: DisplayApplicationMode?
     private var generation = UUID()
+    private var switchTiming: SwitchTiming?
     private var status: PrimarySessionStatus = .waiting
     private var ownerStatus: PrimarySessionStatus = .waiting
     private var onStatus: (@Sendable (PrimarySessionStatus) -> Void)?
@@ -118,19 +119,25 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
     }
 
     private func selectMode(_ mode: DisplayApplicationMode, inputSelection: ExternalAutomaticInputSession?) {
-        guard availableModes.contains(mode) else { return }
-        guard !transitionPending, !quitPending, !actionPending, status.canSelectMode else { return }
+        let timing = SwitchTiming.current
+        guard availableModes.contains(mode), !transitionPending, !quitPending, !actionPending, status.canSelectMode else {
+            timing?.mark("rejected")
+            return
+        }
         inputSettings.cancelInputDetection()
         if selectedMode == mode, activeMode == mode, ownerStatus == .applied, !ownerRetiring {
+            timing?.mark("no_op")
             publish(status)
             return
         }
+        switchTiming = timing
         pendingExplicitInputSession = inputSelection
         do {
             try preferences.select(mode)
             if mode == .internalOnly { try preferences.setExternalHandoffRequested(true) }
         }
-        catch { pendingExplicitInputSession = nil; publish(.unsupported("无法保存模式选择")); return }
+        catch { timing?.mark("rejected", error: error); pendingExplicitInputSession = nil; publish(.unsupported("无法保存模式选择")); return }
+        timing?.mark(mode == .externalPrimary ? "primary_accepted" : "external_only_accepted")
         selectedMode = mode
         if mode == .internalOnly {
             (controller as? ExternalApplicationController)?.setAutomaticReapplicationAllowed(true)
@@ -143,9 +150,10 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
                 && (status == .waiting || isUnsupported(status))) {
                 publish(.applying)
                 configureInput(for: controller, sendOnStart: false)
+                timing?.mark("retry")
                 controller?.retryApplication()
             }
-            else { publish(ownerStatus) }
+            else { timing?.mark("no_op"); publish(ownerStatus) }
             return
         }
         finishHandoff(to: mode)
@@ -153,7 +161,7 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
 
     func retryApplication() {
         guard !transitionPending, !quitPending, !actionPending, status.canRetryApplication,
-              let selectedMode else { return }
+              let selectedMode else { SwitchTiming.current?.mark("rejected"); return }
         selectMode(selectedMode)
     }
 
@@ -266,6 +274,8 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
             completion(pendingStartupRecovery == nil)
             return
         }
+        switchTiming?.mark("cancelled")
+        switchTiming = nil
         quitPending = true
         handoffRecoveryPending = false
         ownerRetiring = true
@@ -337,6 +347,7 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
 
     private func finishHandoff(to mode: DisplayApplicationMode?) {
         if activeMode == .internalOnly, !clearExternalHandoffRequest() { return }
+        switchTiming?.mark("handoff_started")
         transitionPending = true
         ownerRetiring = true
         publish(.applying)
@@ -344,6 +355,7 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
         controller?.quitApplication { [weak self] restored in
             Self.onMainRunLoop { [weak self] in
                 guard let self, self.generation == oldGeneration else { return }
+                self.switchTiming?.mark(restored ? "old_mode_restored" : "restore_failed")
                 self.transitionPending = false
                 guard restored else {
                     self.pendingExplicitInputSession = nil
@@ -364,7 +376,12 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
                 self.handoffCleanupPending = false
                 self.handoffRecoveryPending = false
                 self.ownerRetiring = false
-                if let mode { self.start(mode, recoveryOnly: false, explicitSelection: true) }
+                if let mode {
+                    self.switchTiming?.mark("handoff_finished")
+                    SwitchTiming.$current.withValue(self.switchTiming) {
+                        self.start(mode, recoveryOnly: false, explicitSelection: true)
+                    }
+                }
                 else { self.publish(.applicationFailedRestored) }
             }
         }
@@ -399,7 +416,12 @@ final class DisplayModeCoordinator: PrimaryApplicationControlling, DisplayModeSe
             visible = .unsupported("所选模式尚未生效，\(activeMode.title)会话已暂停")
         } else { visible = status }
         self.status = visible
-        onStatus?(visible)
+        let timing = switchTiming
+        if visible != .applying {
+            timing?.mark(visible == .applied ? "applied_published" : "incomplete_published")
+            switchTiming = nil
+        } else { timing?.mark("applying_published") }
+        SwitchTiming.$current.withValue(timing) { onStatus?(visible) }
     }
 
     private nonisolated static func onMainRunLoop(_ action: @escaping @MainActor @Sendable () -> Void) {

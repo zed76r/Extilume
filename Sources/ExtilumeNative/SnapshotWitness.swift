@@ -183,6 +183,14 @@ func freshWitness<Value: Decodable>(
     trace: (InternalLifecycleStage) -> Void = { _ in },
     validate: (Value) -> Bool
 ) throws -> Value {
+    let kind = switch arguments.first {
+    case "--display-snapshot": "display"
+    case "--active-display-snapshot": "active"
+    case "--internal-display-snapshot": "hardware"
+    default: "other"
+    }
+    let timing = SwitchTiming.current ?? SwitchTiming.process
+    timing?.mark("\(kind)_witness_started")
     var accessError: Error?
     let checkedAccess: (() throws -> Void)? = checkAccess.map { check in
         {
@@ -198,7 +206,8 @@ func freshWitness<Value: Decodable>(
             }
         }
     }
-    try checkWait()
+    do { try checkWait() }
+    catch { timing?.mark("witness_failed", error: error); throw error }
     trace(.witnessSpawnStarted)
     let parentChannel: GuardChannel
     var childChannel: GuardChannel?
@@ -208,6 +217,7 @@ func freshWitness<Value: Decodable>(
         childChannel = pair.1
     } catch {
         trace(.witnessFailed)
+        timing?.mark("witness_failed", error: SnapshotWitnessError.communicationFailed)
         throw SnapshotWitnessError.communicationFailed
     }
 
@@ -218,10 +228,12 @@ func freshWitness<Value: Decodable>(
     } catch {
         childChannel = nil
         trace(.witnessFailed)
+        timing?.mark("witness_failed", error: SnapshotWitnessError.spawnFailed)
         throw SnapshotWitnessError.spawnFailed
     }
     childChannel = nil
     trace(.witnessSpawnFinished)
+    timing?.mark("witness_spawned", peer: witness)
 
     var reaped = false
     do {
@@ -256,8 +268,10 @@ func freshWitness<Value: Decodable>(
         guard status == 0 else { // Darwin wait 状态只有正常 exit(0) 为零；Swift 不导入 wait 宏。
             throw SnapshotWitnessError.processFailed
         }
+        timing?.mark("witness_finished", peer: witness)
         return snapshot
     } catch {
+        timing?.mark("witness_failed", peer: witness, error: accessError ?? sanitized(error))
         trace(.witnessFailed)
         if !reaped {
             trace(.witnessCleanupStarted)

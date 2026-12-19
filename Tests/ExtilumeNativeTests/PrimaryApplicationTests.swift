@@ -46,9 +46,22 @@ final class PrimaryApplicationTests: XCTestCase {
         let fixture = ControllerFixture(snapshot: try makeSnapshot(baseline))
         let statuses = StatusRecorder()
         var controller: PrimaryController? = try makeController(directory: directory, fixture: fixture)
-        controller?.startApplication(registerEvents: false) { statuses.append($0) }
-
+        let timing = SwitchTimingRecorder()
+        timing.record {
+            traceSwitch("menu_action")
+            controller?.startApplication(registerEvents: false) { status in
+                if status == .applied { traceSwitch("applied_observed") }
+                statuses.append(status)
+            }
+        }
         XCTAssertTrue(statuses.wait { $0 == .applied })
+        XCTAssertEqual(timing.stages, ["menu_action", "primary_queued", "primary_started", "primary_prewrite_check",
+                                       "primary_write_returned", "primary_readback", "applied_observed"])
+        let times = timing.markers.map(\.continuousNs)
+        guard times.count == 7 else { return XCTFail("缺失切换计时") }
+        XCTAssertEqual(times, times.sorted())
+        XCTAssertEqual(Set(timing.markers.compactMap(\.request)).count, 1)
+        XCTAssertGreaterThanOrEqual(times[6] - times[0], times[2] - times[1])
         let record = try XCTUnwrap(readRecord(in: directory))
         XCTAssertEqual(record.phase, .owned)
         XCTAssertEqual(record.baseline, baseline)
@@ -82,16 +95,23 @@ final class PrimaryApplicationTests: XCTestCase {
             if fixture.writes.count == 1 { throw FixtureError.injected }
         }
         var controller: PrimaryController? = try makeController(directory: directory, fixture: fixture, writer: writer)
-        controller?.startApplication(registerEvents: false) { statuses.append($0) }
+        let failed = SwitchTimingRecorder()
+        failed.record { controller?.startApplication(registerEvents: false) { statuses.append($0) } }
 
         XCTAssertTrue(statuses.wait { $0 == .applicationFailedRestored })
+        XCTAssertEqual(failed.stages.last, "primary_failed")
+        XCTAssertFalse(failed.stages.contains("primary_readback"))
         let restored = try XCTUnwrap(readRecord(in: directory))
         XCTAssertTrue(restored.canClear)
         XCTAssertEqual(try fixture.snapshot().layout(), baseline)
         XCTAssertEqual(fixture.writes.map(\.appOnly), [true, false])
 
-        controller?.retryApplication()
+        let retry = SwitchTimingRecorder()
+        retry.record { controller?.retryApplication() }
         XCTAssertTrue(statuses.wait { $0 == .applied })
+        XCTAssertEqual(retry.stages, ["retry_queued", "retry_started", "primary_prewrite_check",
+                                      "primary_write_returned", "primary_readback"])
+        XCTAssertNotEqual(failed.markers.first?.request, retry.markers.first?.request)
         let retried = try XCTUnwrap(readRecord(in: directory))
         XCTAssertEqual(retried.phase, .owned)
         XCTAssertNotEqual(retried.session, restored.session)
@@ -949,13 +969,15 @@ final class PrimaryApplicationTests: XCTestCase {
         var controller: PrimaryController? = try makeController(directory: directory, fixture: fixture, writer: writer)
 
         let startupGate = fixture.blockSnapshotRead(after: 2)
-        controller?.startApplication(registerEvents: false) { statuses.append($0) }
+        let timing = SwitchTimingRecorder()
+        timing.record { controller?.startApplication(registerEvents: false) { statuses.append($0) } }
         let startupEntered = startupGate.waitUntilEntered()
         XCTAssertTrue(startupEntered)
         controller?.systemWillSleep()
         startupGate.release()
         XCTAssertTrue(statuses.wait(for: .unsupported("系统睡眠中，等待唤醒")))
         XCTAssertTrue(fixture.writes.isEmpty)
+        XCTAssertEqual(timing.stages, ["primary_queued", "primary_started", "primary_prewrite_check", "cancelled"])
         let prepared = try XCTUnwrap(readRecord(in: directory))
         XCTAssertEqual(prepared.phase, .owned)
         XCTAssertEqual(prepared.baseline, baseline)

@@ -77,6 +77,7 @@ final class InternalApplicationController: PrimaryApplicationControlling {
 
     func retryApplication() {
         if workerPID != nil {
+            SwitchTiming.current?.mark("reusing_helper", peer: helperPID)
             send(.reapply)
         } else if !launchInProgress {
             recoveryOnly = false
@@ -158,6 +159,7 @@ final class InternalApplicationController: PrimaryApplicationControlling {
         }
         quitWatchdog = watchdog
         DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(remaining)), execute: watchdog)
+        SwitchTiming.current?.mark("retiring_worker", peer: workerPID)
         publish(.restoringAndQuitting)
         if workerPID != nil {
             guard channel != nil else { finishQuit(success: false, status: .quitFailed); return }
@@ -201,7 +203,9 @@ final class InternalApplicationController: PrimaryApplicationControlling {
         let readClock = now
         let verificationOnly: Bool
         if case .verifyRestored = command { verificationOnly = true } else { verificationOnly = false }
-        DispatchQueue.global().async { [weak self] in
+        traceSwitch("worker_queue")
+        DispatchQueue.global().async(execute: SwitchTiming.carry { [weak self] in
+            traceSwitch("worker_queue_started")
             do {
                 if verificationOnly {
                     guard let deadline, try readClock() < deadline else { throw GuardError.suspended }
@@ -222,6 +226,7 @@ final class InternalApplicationController: PrimaryApplicationControlling {
                     }
                 }
             } catch {
+                traceSwitch("worker_launch_failed", error: error)
                 Self.onMainRunLoop { [weak self] in
                     guard let self, self.workerRun == run else { return }
                     self.launchInProgress = false
@@ -232,7 +237,7 @@ final class InternalApplicationController: PrimaryApplicationControlling {
                     }
                 }
             }
-        }
+        })
     }
 
     private nonisolated static func handshakeAttempt(
@@ -242,10 +247,13 @@ final class InternalApplicationController: PrimaryApplicationControlling {
         let (parentChannel, workerChannel) = try GuardChannel.pair()
         let challenge = UUID()
         let parentPID = getpid()
+        traceSwitch("worker_spawn_started")
         let pid = try processFactory(
             ["--internal-app-session", directory.path, String(parentPID)], workerChannel
         )
+        traceSwitch("worker_spawned", peer: pid)
         do {
+            traceSwitch("worker_handshake_started", peer: pid)
             try parentChannel.send(InternalApplicationHandshakeRequest(
                 challenge: challenge, parentPID: parentPID, parentUID: UInt32(getuid())
             ))
@@ -258,8 +266,10 @@ final class InternalApplicationController: PrimaryApplicationControlling {
                   kill(pid, 0) == 0 else {
                 throw GuardError.identity
             }
+            traceSwitch("worker_handshake_finished", peer: pid)
             return (pid, .success(parentChannel))
         } catch {
+            traceSwitch("worker_handshake_failed", peer: pid, error: error)
             return (pid, .failure(error))
         }
     }
@@ -711,20 +721,23 @@ final class InternalApplicationController: PrimaryApplicationControlling {
         let run = workerRun
         let deadline = quitDeadline
         let readClock = now
-        DispatchQueue.global().async { [weak self] in
+        if case .reapply = command { traceSwitch("worker_reapply_queued", peer: pid) }
+        DispatchQueue.global().async(execute: SwitchTiming.carry { [weak self] in
             do {
                 if case .verifyRestored = command {
                     guard let deadline, try readClock() < deadline else { throw GuardError.suspended }
                 }
                 try channel.send(command)
+                if case .reapply = command { traceSwitch("worker_reapply_sent", peer: pid) }
             }
             catch {
+                traceSwitch("worker_command_failed", peer: pid, error: error)
                 Self.onMainRunLoop { [weak self] in
                     guard let self, self.workerRun == run else { return }
                     self.channelDidFail(from: pid)
                 }
             }
-        }
+        })
     }
 
     private func publish(_ status: PrimarySessionStatus) {

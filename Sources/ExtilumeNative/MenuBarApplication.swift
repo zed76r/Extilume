@@ -289,9 +289,11 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
             }
             render()
             controller.startApplication(registerEvents: true, recoveryOnly: recoveryOnly) { [weak self] status in
+                let timing = SwitchTiming.current
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.controllerGeneration == generation else { return }
                     self.receive(status)
+                    if !self.terminationPending { timing?.mark(status == .applying ? "applying_rendered" : "status_rendered") }
                 }
             }
         } catch {
@@ -593,10 +595,13 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     @objc private func selectMode(_ sender: NSMenuItem) {
+        let timing = SwitchTiming.enabled ? SwitchTiming(request: UUID()) : nil
+        let entered = timing == nil ? nil : try? ContinuousClock.nanoseconds()
         guard canSelectMode, let selector = modeSelector,
               let rawValue = sender.representedObject as? String,
               let mode = DisplayApplicationMode(rawValue: rawValue),
-              selector.availableModes.contains(mode) else { return }
+              selector.availableModes.contains(mode) else { timing?.mark("rejected"); return }
+        if mode != .internalOnly { timing?.mark("menu_action", at: entered) }
         if mode == .internalOnly, selector.selectedMode == .internalOnly {
             if canRestoreForConfiguration {
                 restoreForConfiguration()
@@ -609,7 +614,7 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
         }
         status = .applying
         render()
-        selector.selectMode(mode)
+        SwitchTiming.$current.withValue(mode == .internalOnly ? nil : timing) { selector.selectMode(mode) }
         render()
     }
 
@@ -619,11 +624,13 @@ final class MenuBarApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuD
     }
 
     @objc private func retryApplication() {
+        let timing = SwitchTiming.enabled && modeSelector?.selectedMode != .internalOnly ? SwitchTiming(request: UUID()) : nil
+        timing?.mark("retry_action")
         guard status.canRetryApplication, !recoveryInProgress, !confirmationInProgress, !terminationPending,
-              let controller else { return }
+              let controller else { timing?.mark("rejected"); return }
         status = .applying
         render()
-        controller.retryApplication()
+        SwitchTiming.$current.withValue(timing) { controller.retryApplication() }
     }
 
     @objc private func retryRecovery() {

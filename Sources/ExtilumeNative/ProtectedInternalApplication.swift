@@ -65,6 +65,7 @@ func performProtectedInternalDisable(
     print("内屏停用阶段：事务返回成功。")
     while true {
         let checkpoint = try beginLinkReadback()
+        traceSwitch("internal_disable_readback_started")
         let actual = try activeSnapshotReader()
         let internalState = try internalReader(responsibility.identity)
         guard internalState.matches(identity: responsibility.identity, hardwareIdentity: responsibility.hardwareIdentity), !internalState.isActive,
@@ -82,6 +83,7 @@ func performProtectedInternalDisable(
         // 读回期间若有合格音频续接，只重做只读核验。
         if try verifyLinkReconfiguration(checkpoint) {
             try checkProtection(record)
+            traceSwitch("internal_disable_readback_verified")
             return (layout, false)
         }
     }
@@ -160,10 +162,12 @@ func translateProtectedInternalLayout(
         try originWriter(origins, gate)
     }
 
+    traceSwitch("protected_primary_readback_started")
     let after = try protectedInternalSnapshot(
         snapshotReader(), internalIdentity: responsibility.identity
     )
     guard after.layout == record.applied else { throw DisplayEnableTransactionError.unsafeTopology }
+    traceSwitch("protected_primary_readback_verified")
     guard try loadRecord() == record else { throw RecoveryError.unfinishedTransaction }
     try checkProtection(record)
 }

@@ -313,14 +313,20 @@ final class DisplayModeCoordinatorTests: XCTestCase {
         coordinator.selectMode(.externalPrimary)
         primary.handler?(.applied)
         await drain()
-        coordinator.selectMode(.externalOnly)
-        coordinator.selectMode(.externalPrimary)
+        let timing = SwitchTimingRecorder()
+        let rejected = SwitchTimingRecorder()
+        timing.record { coordinator.selectMode(.externalOnly) }
+        rejected.record { coordinator.selectMode(.externalPrimary) }
+        XCTAssertEqual(rejected.stages, ["rejected"])
+        XCTAssertFalse(timing.stages.contains("applied_published"))
         XCTAssertEqual(modes, [.externalPrimary])
         primary.handler?(.applied)
         primary.quitCompletion?(true)
         await drain()
         XCTAssertEqual(modes, [.externalPrimary, .externalOnly])
         XCTAssertEqual(internalSession.starts, 1)
+        XCTAssertEqual(timing.stages, ["external_only_accepted", "handoff_started", "applying_published",
+                                       "old_mode_restored", "handoff_finished", "applying_published"])
         primary.handler?(.quitFailed)
         internalSession.handler?(.wakeRecovery)
         await drain()
