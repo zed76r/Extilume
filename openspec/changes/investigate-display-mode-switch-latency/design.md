@@ -2,14 +2,29 @@
 
 ## Context
 
-动机见 [proposal.md](proposal.md)。以下是当前工作区静态事实，尚未运行应用或测量硬件；工作区已有无关诊断改动，实施前须记录实际构建来源和差异。
+动机见 [proposal.md](proposal.md)。核对时 `main` 为 `47d0a3f`，工作区干净，已安装 App 的可执行文件与 `dist-dev/47d0a3f` 中的副本逐字节一致。实施时重新记录构建来源和差异。
+
+### 只读快照采样
+
+双屏均活动时，用 `scripts/verify-guard-interleavings.py` 的 `current_snapshot` 连续调用已安装 App 的 `--display-snapshot`。用单调时钟测量整个调用，包含进程启动、快照读取、通信和退出。5 次快照一致，耗时依次为 135.7、134.9、136.0、134.4、135.8 ms，中位数 135.7 ms，最大值 136.0 ms。
+
+按单次中位数估算从内屏主屏切到外屏主屏时，提交前串行读取普通显示快照的成本：
+
+| 场景 | 读取位置 | 估算 |
+| --- | --- | ---: |
+| 首次选择外屏主屏，无旧责任 | `PrimaryController.apply` 初始读取、落盘后写前复核 | 2 × 135.7 ≈ 271 ms |
+| 仅外屏，需要迁移主屏 | `translateProtectedInternalLayout` 初始读取、显式 gate、`configureOrigins` 开始前和提交前各一次 gate | 4 × 135.7 ≈ 543 ms |
+
+第二行仅计主屏迁移阶段中 `freshGuardSnapshot` 的普通快照部分，另有内屏硬件核验。两行均未测量真实切换，不含排队、旧模式恢复、保护准备、原生提交或写后读回，不能据此判定瓶颈或可节省的时间。重试及互切按实际执行路径单独采样。
+
+### 当前调用路径与门禁
 
 - `MenuBarApplication.selectMode` 先渲染 applying 再调用协调器。`DisplayModeCoordinator.selectMode` 区分首次启动、同模式重试、无操作和 `finishHandoff`；互切须等旧控制器退出恢复、清理责任后才启动下一控制器。勾号／偏好变化不等于主屏已经改变。
 - `PrimaryController` 默认用 `freshSnapshot`：独立 witness 进程执行 `stableSnapshot`，每轮比较前等待 100ms，最多 20 轮；每次 `readSnapshot` 都读取显示列表及 registry 身份证据。`apply` 包括初始快照、持久化后的写前独立读回、原点提交及写后目标读回；上层还有状态核验。多次进程启动和探测是候选成本，不是已证实根因。
 - `PrimaryReapplicationScheduler` 有 1 秒事件合并，但首次 `startApplication` 直接推进 `performApplication`；不能把重连／唤醒定时器直接认作菜单点击延迟。
 - 仅外屏经 `InternalApplicationController` 启动 worker、身份握手，再由 `GuardSession`（`DisplayGuard.swift`）准备保护 helper。`translateProtectedInternalLayout` 在主屏提交前读快照及多次执行 gate；`configureOrigins` 在开始和提交前均调用 gate。`freshGuardSnapshot` 包含独立显示快照及内屏硬件 witness，可能放大累计耗时，但每次验证均有现存安全用途。
 - IPC 超时和 witness 退出轮询是上限／提前完成条件；`InternalApplicationController` 的 10 秒退出 watchdog 不在首次应用路径，不能将这些数值简单相加当作实测延迟。
-- 当前源码保留 `internalFailureLatched` 拒绝仅外屏的逻辑。本次未读取实际偏好或恢复记录，不能断言当前运行实例可否切换；拒绝请求须单独分类。
+- 依据[内屏会话主规范](../../specs/internal-display-session/spec.md)，历史故障不再永久禁用仅外屏。当前会话发生故障时停止新控制并恢复，恢复未完成、身份核验失败或保护未就绪时不得启动新停用。只读快照不能证明本次请求可获准。
 
 ## Goals / Non-Goals
 
@@ -20,6 +35,8 @@
 ## Decisions
 
 ### 1. 先建立同一请求的分段时间线
+
+`InternalLifecycleTiming` 已覆盖内屏硬件 witness、停用事务和部分恢复阶段。复用能对应到本次请求的事件，补齐普通显示快照和菜单到状态渲染的关联。区分主屏迁移与恢复时的原点提交，嵌套的 witness 耗时只用于拆解所属阶段，不重复计入总耗时。
 
 复用现有单调时钟及生命周期诊断方式，最少记录：菜单动作进入、协调器受理／拒绝、执行队列开始、旧模式恢复结束、worker／helper／witness 启动及返回、保护就绪、主屏提交开始／返回、实际主屏读回、内屏停用读回、状态发布／渲染。用本轮临时关联标识串联跨进程记录，保留总耗时，不扣排队或恢复时间；记录阶段、耗时和结果即可，不输出显示器序列号、完整身份或原始敏感记录。
 
@@ -50,7 +67,7 @@
 - [减少等待可能使用过期状态或跳过保护] → 每个候选证明保留核验边界，相关负向测试失败即撤回候选。
 - [减少进程启动改变 witness 独立性] → 优先减少无关准备工作；任何改变独立证明语义的方案超出本最小修复范围，需另行评估。
 - [系统设置和应用承担不同恢复义务] → 主屏实际变化可对比，完整仅外屏流程单独报告必要成本。
-- [现场出现黑屏、冻结、故障锁或未决恢复] → 停止该批次，保留保护和责任；不清锁重试，不将人工救援算成功。
+- [现场出现黑屏、冻结、运行时故障或未决恢复] → 停止该批次，保留保护和恢复责任，不绕过门禁重试，不将人工救援算成功。
 - [未提交诊断改变基线或共享路径影响第三模式] → 固定候选来源，检查共享调用者；必要时运行相关离线回归，不扩展到 PC 输入／停用外屏现场试验。
 
 ## Migration Plan

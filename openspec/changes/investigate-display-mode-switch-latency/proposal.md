@@ -10,7 +10,7 @@
 - 在相同硬件、拓扑及起始布局下，对比应用基线、macOS 显示器设置和修复候选，区分首次选择、重试和两个模式互切。
 - 根据测量尝试最小修复，优先处理经证实的队列阻塞、重复昂贵探测或不适用于显式点击的等待；保留新鲜身份核验、写前复核、独立保护和恢复责任。
 - 增加显式切换的响应与计时验收要求，实际读回前不标记成功；若未复现或没有安全有效的修复，记录结论和剩余瓶颈，不以调短超时或提前更新状态冒充提速。
-- 不扩展显示拓扑支持，不引入新控制 API、常驻服务或性能设置，不处理 PC 输入切换，不借此解锁“仅外屏”故障保护或替代恢复可靠性提案。
+- 不扩展显示拓扑支持，不引入新控制 API、常驻服务或性能设置，不处理 PC 输入切换，不绕过“仅外屏”运行时保护或替代恢复验收。
 
 ## Capabilities
 
@@ -27,5 +27,5 @@
 
 - 预期检查 `MenuBarApplication`、`DisplayModeCoordinator`、`PrimaryController`、`PrimaryReapplicationScheduler`、`InternalApplicationController`、`InternalApplicationWorker`、`GuardSession` 以及共享快照／witness 路径；仅修改有测量依据的路径。
 - 复用现有 Core／Native 测试、可注入控制器和快照读取，补充必要的时序回归及脱敏性能记录；不新增依赖。
-- 与 `fix-internal-display-recovery`、`add-external-display-disable-mode` 并存，不接管其未完成的恢复验收，不覆盖工作区已有诊断改动。
-- 本轮只新增规划文件；实施、真实显示切换／停用及安装需后续对应授权。静态分析和离线测试不能证明肉眼切换速度或真实输出已改善。
+- `fix-internal-display-recovery` 与 `add-external-display-disable-mode` 已归档。内屏恢复剩余验收由 [verify-internal-display-recovery-release](../verify-internal-display-recovery-release/proposal.md) 跟踪，性能调查不接管该验收。
+- [只读快照采样](design.md#只读快照采样)仅用于估算部分成本，尚无真实切换对照。实施、真实显示切换／停用及安装需分别获得对应授权。
